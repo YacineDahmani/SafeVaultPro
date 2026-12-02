@@ -14,8 +14,26 @@
 
 	let activeDropdown = null;
 	const currentDomain = window.location.hostname;
-	const attachedBadges = new WeakMap();
+	let attachedBadges = new WeakMap();
 	const formBadgeMap = new WeakMap();
+	const formSavedItemIds = new WeakMap();
+
+	function isSameOriginWithTop() {
+		if (window.top === window) return true;
+		try {
+			return window.top.location.origin === window.location.origin;
+		} catch {
+			return false;
+		}
+	}
+
+	function isSecureTransport() {
+		return (
+			window.location.protocol === 'https:' ||
+			currentDomain === 'localhost' ||
+			currentDomain === '127.0.0.1'
+		);
+	}
 
 	const SVG_ICONS = {
 		password: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg>',
@@ -845,6 +863,7 @@
 		let startX = 0, startY = 0, initialLeft = 0, initialTop = 0;
 
 		function onPointerDown(e) {
+			if (!e.isTrusted) return;
 			if (e.button !== 0 && e.pointerType === 'mouse') return;
 			isDragging = false;
 			startX = e.clientX;
@@ -858,6 +877,7 @@
 		}
 
 		function onPointerMove(e) {
+			if (!e.isTrusted) return;
 			const dx = e.clientX - startX;
 			const dy = e.clientY - startY;
 			if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
@@ -874,6 +894,7 @@
 		}
 
 		function onPointerUp(e) {
+			if (!e.isTrusted) return;
 			document.removeEventListener('pointermove', onPointerMove);
 			document.removeEventListener('pointerup', onPointerUp);
 			setTimeout(() => badge.classList.remove('safevault-dragging'), 50);
@@ -989,6 +1010,16 @@
 			return;
 		}
 
+		if (!isSameOriginWithTop()) {
+			showEmptyDropdown(badge, "Autofill blocked in cross-origin iframe.");
+			return;
+		}
+
+		if (!isSecureTransport() && (formType === 'login' || formType === 'payment' || formType === 'identity_verification')) {
+			showEmptyDropdown(badge, "Autofill blocked on insecure HTTP page.");
+			return;
+		}
+
 		// 1. Payment Form Handler
 		if (formType === 'payment') {
 			chrome.runtime.sendMessage({ action: "QUERY_ITEMS", domain: currentDomain, fieldType: "card_number" }, (response) => {
@@ -1086,9 +1117,10 @@
 
 		let itemsHtml = '';
 		items.forEach((item) => {
+			const safeId = escapeHtml(item.id);
 			if (item.type === 'password') {
 				itemsHtml += `
-					<div class="safevault-dropdown-item" data-id="${item.id}" data-type="password">
+					<div class="safevault-dropdown-item" data-id="${safeId}" data-type="password">
 						<div class="safevault-item-icon type-password">${SVG_ICONS.password}</div>
 						<div class="safevault-item-details">
 							<div class="safevault-item-title">${escapeHtml(item.title)}</div>
@@ -1102,7 +1134,7 @@
 				const cardHolder = item.cardholderName ? escapeHtml(item.cardholderName) : '';
 				const cvvCode = (item.cvv || item.pin) ? ` | CVV: •••` : '';
 				itemsHtml += `
-					<div class="safevault-dropdown-item" data-id="${item.id}" data-type="card">
+					<div class="safevault-dropdown-item" data-id="${safeId}" data-type="card">
 						<div class="safevault-item-icon type-card">${SVG_ICONS.card}</div>
 						<div class="safevault-item-details">
 							<div class="safevault-item-title">${escapeHtml(item.title)} ${cardHolder ? `(${cardHolder})` : ''}</div>
@@ -1114,7 +1146,7 @@
 			} else if (item.type === 'personal_info') {
 				const sub = item.email || item.phone || item.city || 'Identity Profile';
 				itemsHtml += `
-					<div class="safevault-dropdown-item" data-id="${item.id}" data-type="personal">
+					<div class="safevault-dropdown-item" data-id="${safeId}" data-type="personal">
 						<div class="safevault-item-icon type-personal">${SVG_ICONS.personal_info}</div>
 						<div class="safevault-item-details">
 							<div class="safevault-item-title">${escapeHtml(item.fullName || item.title)}</div>
@@ -1128,7 +1160,7 @@
 				const docType = item.subtype === 'passport' ? 'Passport' : 'National ID';
 				const docId = item.number || item.nin || '';
 				itemsHtml += `
-					<div class="safevault-dropdown-item" data-id="${item.id}" data-type="doc">
+					<div class="safevault-dropdown-item" data-id="${safeId}" data-type="doc">
 						<div class="safevault-item-icon type-personal">${SVG_ICONS.document}</div>
 						<div class="safevault-item-details">
 							<div class="safevault-item-title">${escapeHtml(item.title || docType)}</div>
@@ -1188,7 +1220,7 @@
 		let profileHtml = '';
 		profileItems.forEach(p => {
 			profileHtml += `
-				<div class="safevault-dropdown-item" data-action="fill-profile" data-profile-id="${p.id}">
+				<div class="safevault-dropdown-item" data-action="fill-profile" data-profile-id="${escapeHtml(p.id)}">
 					<div class="safevault-item-icon type-personal">${SVG_ICONS.personal_info}</div>
 					<div class="safevault-item-details">
 						<div class="safevault-item-title">${escapeHtml(p.fullName || p.title)}</div>
@@ -1309,7 +1341,7 @@
 			chrome.runtime.sendMessage(
 				{
 					action: "SAVE_PASSWORD",
-					id: formRoot?.dataset?.safevaultItemId,
+					id: formRoot ? formSavedItemIds.get(formRoot) : undefined,
 					title,
 					username: finalUsername,
 					password: generatedPass,
@@ -1317,10 +1349,10 @@
 					notes: `Generated on registration at ${currentDomain}.`,
 				},
 				(saveRes) => {
-					if (saveRes?.success && saveRes?.item && formRoot?.dataset) {
-						formRoot.dataset.safevaultItemId = saveRes.item.id;
+					if (saveRes?.success && saveRes?.item && formRoot) {
+						formSavedItemIds.set(formRoot, saveRes.item.id);
 					}
-					showToastBanner(saveRes?.queued ? 'Password queued (vault locked)' : 'Password generated & saved');
+					showToastBanner(saveRes?.success ? 'Password generated & saved' : (saveRes?.error || 'Vault is locked'));
 				}
 			);
 		});
@@ -1752,7 +1784,7 @@
 			chrome.runtime.sendMessage(
 				{
 					action: "SAVE_PASSWORD",
-					id: form.dataset?.safevaultItemId,
+					id: formSavedItemIds.get(form),
 					title,
 					username: userVal,
 					password: passVal,
@@ -1761,8 +1793,8 @@
 				},
 				(res) => {
 					if (res?.success) {
-						if (res.item && form.dataset) form.dataset.safevaultItemId = res.item.id;
-						showToastBanner(res.queued ? 'Credentials queued (vault locked)' : 'New credentials saved to vault');
+						if (res.item) formSavedItemIds.set(form, res.item.id);
+						showToastBanner('New credentials saved to vault');
 					}
 				}
 			);

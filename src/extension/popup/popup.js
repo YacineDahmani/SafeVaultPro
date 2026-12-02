@@ -62,11 +62,24 @@ document.addEventListener('DOMContentLoaded', () => {
 		});
 	}
 
+	const renderedItemsById = new Map();
+	let clipboardClearTimer = null;
+
+	function copySecretWithClear(value) {
+		if (!value) return;
+		navigator.clipboard.writeText(value);
+		if (clipboardClearTimer) clearTimeout(clipboardClearTimer);
+		clipboardClearTimer = setTimeout(() => {
+			navigator.clipboard.writeText('').catch(() => {});
+			clipboardClearTimer = null;
+		}, 30000);
+	}
+
 	function loadMatchedItems() {
 		if (!currentDomain) return;
 		chrome.runtime.sendMessage({ action: "QUERY_ITEMS", domain: currentDomain }, (res) => {
 			if (!res || !res.success) {
-				matchedList.innerHTML = `<div class="empty-state">${res?.error || 'Failed to fetch items'}</div>`;
+				matchedList.innerHTML = `<div class="empty-state">${escapeHtml(res?.error || 'Failed to fetch items')}</div>`;
 				return;
 			}
 			renderItems(matchedList, res.items, true);
@@ -82,7 +95,7 @@ document.addEventListener('DOMContentLoaded', () => {
 		}
 		chrome.runtime.sendMessage({ action: "QUERY_ITEMS", q }, (res) => {
 			if (!res || !res.success) {
-				searchList.innerHTML = `<div class="empty-state">${res?.error || 'No results'}</div>`;
+				searchList.innerHTML = `<div class="empty-state">${escapeHtml(res?.error || 'No results')}</div>`;
 				return;
 			}
 			renderItems(searchList, res.items, false);
@@ -136,8 +149,11 @@ document.addEventListener('DOMContentLoaded', () => {
 					copyVal = item.notes || item.content || '';
 				}
 
+				renderedItemsById.set(String(item.id), { item, copyVal });
+				const safeId = escapeHtml(item.id);
+
 				return `
-				<div class="item-card" data-id="${item.id}">
+				<div class="item-card" data-id="${safeId}">
 					<div class="item-icon ${iconType}">${iconSvg}</div>
 					<div class="item-info">
 						<div class="item-title">${escapeHtml(title)}</div>
@@ -146,10 +162,10 @@ document.addEventListener('DOMContentLoaded', () => {
 					<div class="item-actions">
 						${
 							item.type === 'password'
-								? `<button class="action-btn copy-pass" data-val="${escapeHtml(item.password)}">Copy</button>`
+								? `<button class="action-btn copy-pass" data-item-id="${safeId}">Copy</button>`
 								: item.type === 'totp'
-								? `<button class="action-btn copy-totp" data-secret="${escapeHtml(item.secret)}">Copy Code</button>`
-								: `<button class="action-btn copy-info" data-val="${escapeHtml(copyVal)}">Copy</button>`
+								? `<button class="action-btn copy-totp" data-item-id="${safeId}">Copy Code</button>`
+								: `<button class="action-btn copy-info" data-item-id="${safeId}">Copy</button>`
 						}
 					</div>
 				</div>
@@ -157,22 +173,26 @@ document.addEventListener('DOMContentLoaded', () => {
 			})
 			.join('');
 
-		// Add copy listeners
+		// Add copy listeners using in-memory item map (no secrets stored in DOM attributes)
 		container.querySelectorAll('.copy-pass').forEach((btn) => {
 			btn.addEventListener('click', (e) => {
 				e.stopPropagation();
-				navigator.clipboard.writeText(btn.dataset.val);
-				showToast(btn, 'Password copied');
+				const entry = renderedItemsById.get(btn.dataset.itemId);
+				if (entry?.item?.password) {
+					copySecretWithClear(entry.item.password);
+					showToast(btn, 'Password copied');
+				}
 			});
 		});
 
 		container.querySelectorAll('.copy-totp').forEach((btn) => {
 			btn.addEventListener('click', (e) => {
 				e.stopPropagation();
-				const secret = btn.dataset.secret;
-				chrome.runtime.sendMessage({ action: "GET_TOTP", secret }, (res) => {
+				const entry = renderedItemsById.get(btn.dataset.itemId);
+				if (!entry?.item) return;
+				chrome.runtime.sendMessage({ action: "GET_TOTP", itemId: entry.item.id }, (res) => {
 					if (res && res.success && res.code) {
-						navigator.clipboard.writeText(res.code);
+						copySecretWithClear(res.code);
 						showToast(btn, `Code: ${res.code}`);
 					}
 				});
@@ -182,9 +202,9 @@ document.addEventListener('DOMContentLoaded', () => {
 		container.querySelectorAll('.copy-info').forEach((btn) => {
 			btn.addEventListener('click', (e) => {
 				e.stopPropagation();
-				const val = btn.dataset.val;
-				if (val) {
-					navigator.clipboard.writeText(val);
+				const entry = renderedItemsById.get(btn.dataset.itemId);
+				if (entry?.copyVal) {
+					copySecretWithClear(entry.copyVal);
 					showToast(btn, 'Copied');
 				}
 			});
@@ -262,7 +282,7 @@ document.addEventListener('DOMContentLoaded', () => {
 	copyGenBtn.addEventListener('click', () => {
 		const pwd = genPasswordText.textContent;
 		if (pwd && pwd !== 'Click Generate') {
-			navigator.clipboard.writeText(pwd);
+			copySecretWithClear(pwd);
 			showToast(copyGenBtn, 'Password copied');
 		}
 	});

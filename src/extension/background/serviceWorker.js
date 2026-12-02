@@ -4,10 +4,10 @@ let cachedAuthToken = "";
 async function getAuthToken() {
 	if (cachedAuthToken) return cachedAuthToken;
 	try {
-		const res = await fetch(chrome.runtime.getURL("bridge-token.json"));
+		const res = await fetch(chrome.runtime.getURL("bridge-token.json"), { cache: "no-store" });
 		if (res.ok) {
 			const data = await res.json();
-			if (data && data.token) {
+			if (data && typeof data.token === "string" && data.token.length >= 32) {
 				cachedAuthToken = data.token;
 				return cachedAuthToken;
 			}
@@ -15,11 +15,14 @@ async function getAuthToken() {
 	} catch (e) {
 		console.warn("Failed to read bridge-token.json:", e);
 	}
-	return "sv_tok_7c9e1b4f2a8d3e6a0b5c9d8e7f2a1b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f01";
+	return "";
 }
 
 async function authFetch(url, options = {}) {
 	const token = await getAuthToken();
+	if (!token) {
+		throw new Error("Bridge token not configured. Open SafeVaultPro desktop app.");
+	}
 	const headers = new Headers(options.headers || {});
 	headers.set("Authorization", `Bearer ${token}`);
 	return fetch(url, {
@@ -75,11 +78,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 	}
 
 	if (message.action === "QUERY_ITEMS") {
-		const domain = message.domain || "";
-		const q = message.q || "";
+		let domain = message.domain || "";
+		let protocol = "";
+		// For content scripts, derive domain & protocol strictly from browser-verified sender URL
+		if (sender?.tab) {
+			const senderUrlStr = sender.url || sender.tab.url || "";
+			try {
+				const parsed = new URL(senderUrlStr);
+				domain = parsed.hostname;
+				protocol = parsed.protocol;
+			} catch {
+				sendResponse({ success: false, error: "Invalid sender origin" });
+				return true;
+			}
+		}
+		const q = sender?.tab ? "" : (message.q || "");
 		const type = message.type || "all";
 		const fieldType = message.fieldType || "";
-		const url = `${API_BASE}/query?domain=${encodeURIComponent(domain)}&q=${encodeURIComponent(q)}&type=${encodeURIComponent(type)}&fieldType=${encodeURIComponent(fieldType)}`;
+		const url = `${API_BASE}/query?domain=${encodeURIComponent(domain)}&protocol=${encodeURIComponent(protocol)}&q=${encodeURIComponent(q)}&type=${encodeURIComponent(type)}&fieldType=${encodeURIComponent(fieldType)}`;
 
 		authFetch(url)
 			.then((res) => res.json())
@@ -89,8 +105,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 	}
 
 	if (message.action === "GET_TOTP") {
-		const secret = message.secret || "";
-		authFetch(`${API_BASE}/totp?secret=${encodeURIComponent(secret)}`)
+		const { itemId, secret } = message;
+		authFetch(`${API_BASE}/totp`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ itemId, secret }),
+		})
 			.then((res) => res.json())
 			.then((data) => sendResponse(data))
 			.catch((err) => sendResponse({ success: false, error: err.message }));
@@ -99,7 +119,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 	if (message.action === "GENERATE_PASSWORD") {
 		const { length, uppercase, numbers, symbols } = message;
-		const url = `${API_BASE}/generate?length=${length || 16}&uppercase=${uppercase !== false}&numbers=${numbers !== false}&symbols=${symbols !== false}`;
+		const safeLen = Math.min(Math.max(parseInt(length, 10) || 16, 8), 128);
+		const url = `${API_BASE}/generate?length=${safeLen}&uppercase=${uppercase !== false}&numbers=${numbers !== false}&symbols=${symbols !== false}`;
 		authFetch(url)
 			.then((res) => res.json())
 			.then((data) => sendResponse(data))
@@ -108,11 +129,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 	}
 
 	if (message.action === "SAVE_PASSWORD") {
-		const { id, title, username, password, url, notes } = message;
+		const { id, title, username, password, notes } = message;
+		const verifiedUrl = sender?.tab ? (sender.url || sender.tab.url || "") : (message.url || "");
 		authFetch(`${API_BASE}/save-password`, {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({ id, title, username, password, url, notes }),
+			body: JSON.stringify({ id, title, username, password, url: verifiedUrl, notes }),
 		})
 			.then((res) => res.json())
 			.then((data) => sendResponse(data))
