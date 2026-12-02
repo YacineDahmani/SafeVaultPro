@@ -27,7 +27,11 @@ class Program {
                 psi.WindowStyle = ProcessWindowStyle.Hidden;
 
                 if (args.Length > 0) {
-                    psi.Arguments = string.Join(" ", args);
+                    string[] quoted = new string[args.Length];
+                    for (int i = 0; i < args.Length; i++) {
+                        quoted[i] = "\"" + args[i].Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+                    }
+                    psi.Arguments = string.Join(" ", quoted);
                 }
 
                 Process.Start(psi);
