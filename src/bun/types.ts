@@ -102,6 +102,8 @@ export interface VaultMetadata {
 		algorithm: "AES-256-GCM";
 		kdf: "Argon2id" | "PBKDF2";
 		iterations: number;
+		memorySize?: number;
+		parallelism?: number;
 	};
 }
 

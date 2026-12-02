@@ -28,6 +28,12 @@ export function getVaultMetadata(): VaultMetadata | null {
 
 const VAULT_BACKUP_KEY = "safevault_encrypted_store_backup";
 
+export function clearVaultBackup(): void {
+	if (typeof localStorage !== "undefined") {
+		localStorage.removeItem(VAULT_BACKUP_KEY);
+	}
+}
+
 export async function saveEncryptedVault(
 	items: VaultItem[],
 	key: CryptoKey,

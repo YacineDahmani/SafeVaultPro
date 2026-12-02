@@ -26,9 +26,9 @@ export async function copySecretToClipboard(
 				try {
 					if (typeof navigator !== "undefined" && navigator.clipboard) {
 						const currentText = await navigator.clipboard.readText().catch(() => null);
-						if (currentText === lastCopiedSecret) {
+						// Clear if clipboard still holds our secret, or if readText was blocked (e.g. unfocused WebView)
+						if (currentText === null || currentText === lastCopiedSecret) {
 							await navigator.clipboard.writeText("");
-							console.log("SafeVault clipboard cleared automatically after timeout.");
 							if (onCleared) onCleared();
 						}
 					}

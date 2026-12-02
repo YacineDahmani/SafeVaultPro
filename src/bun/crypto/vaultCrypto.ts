@@ -11,11 +11,20 @@ function bufToHex(buffer: Uint8Array): string {
 }
 
 function hexToBuf(hex: string): Uint8Array {
+	if (!hex || hex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(hex)) {
+		throw new Error("Invalid hex encoding.");
+	}
 	const bytes = new Uint8Array(hex.length / 2);
 	for (let i = 0; i < hex.length; i += 2) {
 		bytes[i / 2] = parseInt(hex.substring(i, i + 2), 16);
 	}
 	return bytes;
+}
+
+export interface KdfParams {
+	memorySize?: number;
+	iterations?: number;
+	parallelism?: number;
 }
 
 export function generateSaltHex(): string {
@@ -27,34 +36,41 @@ export function generateSaltHex(): string {
 export async function deriveMasterKey(
 	password: string,
 	saltHex: string,
+	params?: KdfParams,
 ): Promise<CryptoKey> {
 	const salt = hexToBuf(saltHex);
+	const memorySize = Math.min(Math.max(Math.floor(params?.memorySize ?? 65536), 16384), 524288);
+	const iterations = Math.min(Math.max(Math.floor(params?.iterations ?? 3), 2), 20);
+	const parallelism = Math.min(Math.max(Math.floor(params?.parallelism ?? 1), 1), 8);
 
-	let rawKey: Uint8Array;
+	let rawKey: Uint8Array | null = null;
 	try {
-		// Enforce Argon2id key derivation
 		const hashHex = await argon2id({
 			password,
 			salt,
-			parallelism: 1,
-			memorySize: 65536, // 64 MB
-			iterations: 3,
-			hashLength: 32, // 256 bits
+			parallelism,
+			memorySize,
+			iterations,
+			hashLength: 32,
 			outputType: "hex",
 		});
 		rawKey = hexToBuf(hashHex);
+
+		return await crypto.subtle.importKey(
+			"raw",
+			rawKey as BufferSource,
+			{ name: "AES-GCM", length: 256 },
+			false,
+			["encrypt", "decrypt"],
+		);
 	} catch (e) {
 		console.error("Argon2id key derivation error:", e);
 		throw new Error("Failed to derive master cryptographic key using Argon2id.");
+	} finally {
+		if (rawKey) {
+			rawKey.fill(0);
+		}
 	}
-
-	return await crypto.subtle.importKey(
-		"raw",
-		rawKey as BufferSource,
-		{ name: "AES-GCM", length: 256 },
-		false,
-		["encrypt", "decrypt"],
-	);
 }
 
 export async function encryptVaultData(
@@ -127,7 +143,8 @@ export function generatePassword(options?: {
 	numbers?: boolean;
 	symbols?: boolean;
 }): string {
-	const length = Math.max(options?.length ?? 20, 8);
+	const rawLength = Number.isFinite(options?.length) ? Math.floor(options!.length!) : 20;
+	const length = Math.min(Math.max(rawLength, 8), 128);
 	const uppercase = options?.uppercase ?? true;
 	const lowercase = options?.lowercase ?? true;
 	const numbers = options?.numbers ?? true;
@@ -169,11 +186,11 @@ export function generatePassword(options?: {
 		resultChars.push(getRandomChar(charset));
 	}
 
-	// Cryptographic Fisher-Yates shuffle with unbiased sampling
-	const randIndexBuf = new Uint8Array(1);
+	// Cryptographic Fisher-Yates shuffle with 32-bit unbiased rejection sampling
+	const randIndexBuf = new Uint32Array(1);
 	for (let i = resultChars.length - 1; i > 0; i--) {
 		const range = i + 1;
-		const maxValid = 256 - (256 % range);
+		const maxValid = 0x100000000 - (0x100000000 % range);
 		let j: number;
 		while (true) {
 			crypto.getRandomValues(randIndexBuf);

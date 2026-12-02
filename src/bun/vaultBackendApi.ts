@@ -11,16 +11,69 @@ import {
 	saveEncryptedVault,
 	saveVaultMetadata,
 } from "./db/vaultStorage";
+import { getVaultSettings } from "./db/settingsStorage";
 import { getInitialSeedItems } from "./db/seedVault";
 import { copySecretToClipboard } from "./services/clipboardService";
 import { generateTotpStatus, parseOtpauthUrl } from "./totp/totpEngine";
 import type { VaultItem, VaultItemType, VaultMetadata } from "./types";
 import { scanQrCodeFromBlob } from "./ocr/qrScanner";
 
+const LOCKOUT_STORAGE_KEY = "safevault_unlock_lockout";
+
+interface LockoutState {
+	attempts: number;
+	lockedUntil: number;
+}
+
+function readLockoutState(): LockoutState {
+	if (typeof localStorage === "undefined") return { attempts: 0, lockedUntil: 0 };
+	try {
+		const raw = localStorage.getItem(LOCKOUT_STORAGE_KEY);
+		if (!raw) return { attempts: 0, lockedUntil: 0 };
+		const parsed = JSON.parse(raw);
+		return {
+			attempts: typeof parsed.attempts === "number" && parsed.attempts >= 0 ? parsed.attempts : 0,
+			lockedUntil: typeof parsed.lockedUntil === "number" && parsed.lockedUntil >= 0 ? parsed.lockedUntil : 0,
+		};
+	} catch {
+		return { attempts: 0, lockedUntil: 0 };
+	}
+}
+
+function writeLockoutState(state: LockoutState): void {
+	if (typeof localStorage !== "undefined") {
+		if (state.attempts === 0 && state.lockedUntil === 0) {
+			localStorage.removeItem(LOCKOUT_STORAGE_KEY);
+		} else {
+			localStorage.setItem(LOCKOUT_STORAGE_KEY, JSON.stringify(state));
+		}
+	}
+}
+
 export class VaultBackendAPI {
 	private activeMasterKey: CryptoKey | null = null;
 	private cachedItems: VaultItem[] = [];
 	private isUnlocked = false;
+	private memoryLockout: LockoutState = { attempts: 0, lockedUntil: 0 };
+
+	private getLockoutState(): LockoutState {
+		const stored = readLockoutState();
+		return {
+			attempts: Math.max(this.memoryLockout.attempts, stored.attempts),
+			lockedUntil: Math.max(this.memoryLockout.lockedUntil, stored.lockedUntil),
+		};
+	}
+
+	private setLockoutState(state: LockoutState): void {
+		this.memoryLockout = state;
+		writeLockoutState(state);
+	}
+
+	public getLockoutRemainingSeconds(): number {
+		const { lockedUntil } = this.getLockoutState();
+		const remainingMs = lockedUntil - Date.now();
+		return remainingMs > 0 ? Math.ceil(remainingMs / 1000) : 0;
+	}
 
 	public isConfigured(): boolean {
 		return getVaultMetadata() !== null;
@@ -41,6 +94,7 @@ export class VaultBackendAPI {
 			throw new Error("Master password must be at least 10 characters long.");
 		}
 
+		const settings = getVaultSettings();
 		const saltHex = generateSaltHex();
 		const metadata: VaultMetadata = {
 			vaultId: `vault-${Date.now()}`,
@@ -49,15 +103,18 @@ export class VaultBackendAPI {
 			params: {
 				algorithm: "AES-256-GCM",
 				kdf: "Argon2id",
-				iterations: 3,
+				iterations: settings.argon2Iterations,
+				memorySize: settings.argon2Memory,
+				parallelism: settings.argon2Parallelism,
 			},
 		};
 
-		const key = await deriveMasterKey(masterPassword, saltHex);
+		const key = await deriveMasterKey(masterPassword, saltHex, metadata.params);
 		const initialItems = getInitialSeedItems();
 
 		saveVaultMetadata(metadata);
 		await saveEncryptedVault(initialItems, key);
+		this.setLockoutState({ attempts: 0, lockedUntil: 0 });
 
 		this.activeMasterKey = key;
 		this.cachedItems = initialItems;
@@ -68,19 +125,36 @@ export class VaultBackendAPI {
 	public async unlockVault(masterPassword: string): Promise<boolean> {
 		const metadata = getVaultMetadata();
 		if (!metadata) {
-			// If not set up yet, initialize with master password
 			return await this.setupVault(masterPassword);
 		}
 
-		const key = await deriveMasterKey(masterPassword, metadata.saltHex);
+		const remaining = this.getLockoutRemainingSeconds();
+		if (remaining > 0) {
+			throw new Error(`Too many failed attempts. Try again in ${remaining} seconds.`);
+		}
+
+		const key = await deriveMasterKey(masterPassword, metadata.saltHex, metadata.params);
 		try {
 			const items = await loadEncryptedVault(key);
+			this.setLockoutState({ attempts: 0, lockedUntil: 0 });
 			this.activeMasterKey = key;
 			this.cachedItems = items;
 			this.isUnlocked = true;
 			return true;
 		} catch (e) {
 			this.isUnlocked = false;
+			const prev = this.getLockoutState();
+			const nextAttempts = prev.attempts + 1;
+			let lockedUntil = 0;
+			if (nextAttempts >= 3) {
+				const penaltySeconds = Math.min(Math.pow(2, nextAttempts - 3) * 10, 3600);
+				lockedUntil = Date.now() + penaltySeconds * 1000;
+			}
+			this.setLockoutState({ attempts: nextAttempts, lockedUntil });
+			if (lockedUntil > 0) {
+				const secs = Math.ceil((lockedUntil - Date.now()) / 1000);
+				throw new Error(`Too many failed attempts. Try again in ${secs} seconds.`);
+			}
 			throw new Error("Incorrect master password");
 		}
 	}
