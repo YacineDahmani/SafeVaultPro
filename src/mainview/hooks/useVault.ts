@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { vaultBackend } from "../../bun/vaultBackendApi";
 import { getVaultSettings, saveVaultSettings, type VaultSettings } from "../../bun/db/settingsStorage";
 import type { VaultItem, VaultItemType, CardSubtype } from "../../bun/types";
 import type { ToastType } from "../components/Toast";
+import { getBridgeAuthHeaders } from "../utils/bridgeToken";
 
 export type NavCategory =
 	| "dashboard"
@@ -29,6 +30,10 @@ export function useVault() {
 
 	// Settings state & persistence
 	const [settings, setSettings] = useState<VaultSettings>(() => getVaultSettings());
+	const lockOnSleepRef = useRef(settings.lockOnSleep);
+	useEffect(() => {
+		lockOnSleepRef.current = settings.lockOnSleep;
+	}, [settings.lockOnSleep]);
 
 	const updateSettings = useCallback((partial: Partial<VaultSettings>) => {
 		const updated = saveVaultSettings(partial);
@@ -37,10 +42,7 @@ export function useVault() {
 		// Immediately sync to Bun backend bridge so tray and close handlers reflect changes
 		fetch("http://localhost:48920/api/settings", {
 			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				"Authorization": `Bearer ${BRIDGE_AUTH_TOKEN}`,
-			},
+			headers: getBridgeAuthHeaders({ "Content-Type": "application/json" }),
 			body: JSON.stringify(updated),
 		}).catch(() => {});
 	}, []);
@@ -51,9 +53,7 @@ export function useVault() {
 		const hasSavedLocal = typeof localStorage !== "undefined" && localStorage.getItem("safevault_user_settings") !== null;
 
 		fetch("http://localhost:48920/api/settings", {
-			headers: {
-				"Authorization": `Bearer ${BRIDGE_AUTH_TOKEN}`,
-			},
+			headers: getBridgeAuthHeaders(),
 		})
 			.then((res) => res.json())
 			.then((data) => {
@@ -62,10 +62,7 @@ export function useVault() {
 						// Local settings are user-configured; ensure backend is synchronized with them
 						fetch("http://localhost:48920/api/settings", {
 							method: "POST",
-							headers: {
-								"Content-Type": "application/json",
-								"Authorization": `Bearer ${BRIDGE_AUTH_TOKEN}`,
-							},
+							headers: getBridgeAuthHeaders({ "Content-Type": "application/json" }),
 							body: JSON.stringify(localSettings),
 						}).catch(() => {});
 					} else {
@@ -104,8 +101,6 @@ export function useVault() {
 		setIsUnlocked(vaultBackend.getUnlockStatus());
 	}, []);
 
-const BRIDGE_AUTH_TOKEN = "sv_tok_7c9e1b4f2a8d3e6a0b5c9d8e7f2a1b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f01";
-
 	// Ingest items captured/saved by the browser extension into the local encrypted vault
 	const ingestPendingItems = useCallback(async (pendingItems: VaultItem[]) => {
 		if (!vaultBackend.getUnlockStatus() || !Array.isArray(pendingItems) || pendingItems.length === 0) {
@@ -122,10 +117,7 @@ const BRIDGE_AUTH_TOKEN = "sv_tok_7c9e1b4f2a8d3e6a0b5c9d8e7f2a1b4c5d6e7f8a9b0c1d
 			if (ackIds.length > 0) {
 				await fetch("http://localhost:48920/api/ack-pending", {
 					method: "POST",
-					headers: {
-						"Content-Type": "application/json",
-						"Authorization": `Bearer ${BRIDGE_AUTH_TOKEN}`,
-					},
+					headers: getBridgeAuthHeaders({ "Content-Type": "application/json" }),
 					body: JSON.stringify({ ids: ackIds }),
 				}).catch(() => {});
 
@@ -161,10 +153,7 @@ const BRIDGE_AUTH_TOKEN = "sv_tok_7c9e1b4f2a8d3e6a0b5c9d8e7f2a1b4c5d6e7f8a9b0c1d
 		try {
 			fetch("http://localhost:48920/api/sync", {
 				method: "POST",
-				headers: {
-					"Content-Type": "application/json",
-					"Authorization": `Bearer ${BRIDGE_AUTH_TOKEN}`,
-				},
+				headers: getBridgeAuthHeaders({ "Content-Type": "application/json" }),
 				body: JSON.stringify({ unlocked, items: vaultItems }),
 			})
 				.then((res) => res.json())
@@ -260,9 +249,25 @@ const BRIDGE_AUTH_TOKEN = "sv_tok_7c9e1b4f2a8d3e6a0b5c9d8e7f2a1b4c5d6e7f8a9b0c1d
 		let eventSource: EventSource | null = null;
 		let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
-		function connectSSE() {
+		let cancelled = false;
+
+		async function connectSSE() {
 			try {
-				eventSource = new EventSource("http://localhost:48920/api/events");
+				const ticketRes = await fetch("http://localhost:48920/api/events-ticket", {
+					method: "POST",
+					headers: getBridgeAuthHeaders(),
+				});
+				if (!ticketRes.ok || cancelled) {
+					scheduleReconnect();
+					return;
+				}
+				const ticketData = await ticketRes.json();
+				if (!ticketData?.ticket || cancelled) {
+					scheduleReconnect();
+					return;
+				}
+
+				eventSource = new EventSource(`http://localhost:48920/api/events?ticket=${encodeURIComponent(ticketData.ticket)}`);
 				eventSource.onmessage = (event) => {
 					try {
 						const data = JSON.parse(event.data);
@@ -271,7 +276,7 @@ const BRIDGE_AUTH_TOKEN = "sv_tok_7c9e1b4f2a8d3e6a0b5c9d8e7f2a1b4c5d6e7f8a9b0c1d
 						} else if (data && data.type === "VAULT_LOCKED") {
 							lock();
 						} else if (data && data.type === "SYSTEM_SLEEP") {
-							if (settings.lockOnSleep) {
+							if (lockOnSleepRef.current) {
 								lock();
 							}
 						}
@@ -284,24 +289,29 @@ const BRIDGE_AUTH_TOKEN = "sv_tok_7c9e1b4f2a8d3e6a0b5c9d8e7f2a1b4c5d6e7f8a9b0c1d
 						eventSource.close();
 						eventSource = null;
 					}
-					// Reconnect with backoff rather than aggressive polling
-					if (!reconnectTimer) {
-						reconnectTimer = setTimeout(() => {
-							reconnectTimer = null;
-							if (vaultBackend.getUnlockStatus()) {
-								connectSSE();
-							}
-						}, 5000);
-					}
+					scheduleReconnect();
 				};
 			} catch (e) {
 				console.error("SSE connection failed:", e);
+				scheduleReconnect();
+			}
+		}
+
+		function scheduleReconnect() {
+			if (!cancelled && !reconnectTimer) {
+				reconnectTimer = setTimeout(() => {
+					reconnectTimer = null;
+					if (!cancelled && vaultBackend.getUnlockStatus()) {
+						connectSSE();
+					}
+				}, 5000);
 			}
 		}
 
 		connectSSE();
 
 		return () => {
+			cancelled = true;
 			if (eventSource) {
 				eventSource.close();
 			}
@@ -384,7 +394,9 @@ const BRIDGE_AUTH_TOKEN = "sv_tok_7c9e1b4f2a8d3e6a0b5c9d8e7f2a1b4c5d6e7f8a9b0c1d
 				showToast("Vault unlocked", "success");
 
 				// Ingest any credentials queued while vault was locked
-				fetch("http://localhost:48920/api/pending-items")
+				fetch("http://localhost:48920/api/pending-items", {
+					headers: getBridgeAuthHeaders(),
+				})
 					.then((r) => r.json())
 					.then((data) => {
 						if (data && data.success && Array.isArray(data.items) && data.items.length > 0) {

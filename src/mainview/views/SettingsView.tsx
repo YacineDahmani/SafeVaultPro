@@ -21,12 +21,11 @@ import {
 	Check,
 	AlertOctagon,
 } from "lucide-react";
-import { getVaultMetadata, saveEncryptedVault, saveVaultMetadata } from "../../bun/db/vaultStorage";
+import { clearVaultBackup, getVaultMetadata, saveEncryptedVault, saveVaultMetadata } from "../../bun/db/vaultStorage";
 import { deriveMasterKey, calculatePasswordEntropy, generateSaltHex } from "../../bun/crypto/vaultCrypto";
 import { vaultBackend } from "../../bun/vaultBackendApi";
 import type { useVault } from "../hooks/useVault";
-
-const BRIDGE_AUTH_TOKEN = "sv_tok_7c9e1b4f2a8d3e6a0b5c9d8e7f2a1b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f01";
+import { getBridgeAuthHeaders, getBridgeAuthToken } from "../utils/bridgeToken";
 
 interface SettingsViewProps {
 	vault: ReturnType<typeof useVault>;
@@ -90,9 +89,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vault, onBack }) => 
 		const start = performance.now();
 		try {
 			const res = await fetch("http://localhost:48920/api/status", {
-				headers: {
-					Authorization: `Bearer ${BRIDGE_AUTH_TOKEN}`,
-				},
+				headers: getBridgeAuthHeaders(),
 			});
 			const latency = Math.round(performance.now() - start);
 			if (res.ok) {
@@ -109,9 +106,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vault, onBack }) => 
 	};
 
 	const copyBridgeToken = async () => {
-		await navigator.clipboard.writeText(BRIDGE_AUTH_TOKEN);
+		const token = getBridgeAuthToken();
+		if (!token) {
+			showToast("Bridge auth token unavailable", "warning");
+			return;
+		}
+		await vault.copySecret(token, "Bridge auth token");
 		setCopiedToken(true);
-		showToast("Bridge auth token copied to clipboard", "success");
 		setTimeout(() => setCopiedToken(false), 2000);
 	};
 
@@ -148,7 +149,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vault, onBack }) => 
 
 			// Derive new key using Argon2id with active tuning
 			const saltHex = generateSaltHex();
-			const newKey = await deriveMasterKey(newPassword, saltHex);
+			const kdfParams = {
+				memorySize: settings.argon2Memory,
+				iterations: settings.argon2Iterations,
+				parallelism: settings.argon2Parallelism,
+			};
+			const newKey = await deriveMasterKey(newPassword, saltHex, kdfParams);
 
 			const metadata = {
 				vaultId: getVaultMetadata()?.vaultId || `vault-${Date.now()}`,
@@ -157,12 +163,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vault, onBack }) => 
 				params: {
 					algorithm: "AES-256-GCM" as const,
 					kdf: "Argon2id" as const,
-					iterations: settings.argon2Iterations,
+					iterations: kdfParams.iterations,
+					memorySize: kdfParams.memorySize,
+					parallelism: kdfParams.parallelism,
 				},
 			};
 
 			saveVaultMetadata(metadata);
 			await saveEncryptedVault(allItems, newKey);
+			// Wipe previous-key backup snapshot so old master password ciphertext is not retained
+			clearVaultBackup();
 
 			// Keep backend unlocked with new key
 			await vaultBackend.unlockVault(newPassword);
@@ -193,7 +203,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vault, onBack }) => 
 
 		const start = performance.now();
 		try {
-			await deriveMasterKey(testPassword, testSalt);
+			await deriveMasterKey(testPassword, testSalt, {
+				memorySize: settings.argon2Memory,
+				iterations: settings.argon2Iterations,
+				parallelism: settings.argon2Parallelism,
+			});
 			const durationMs = Math.round(performance.now() - start);
 			const throughput = Math.round((memMB * iters * 1000) / (durationMs || 1));
 
@@ -321,21 +335,37 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vault, onBack }) => 
 		const file = e.target.files?.[0];
 		if (!file) return;
 
+		const isHex = (v: unknown, minLen = 2): v is string =>
+			typeof v === "string" && v.length >= minLen && v.length % 2 === 0 && /^[0-9a-fA-F]+$/.test(v);
+
 		const reader = new FileReader();
 		reader.onload = async (evt) => {
 			try {
 				const content = evt.target?.result as string;
 				const data = JSON.parse(content);
 
-				if (!data.metadata || !data.encryptedStore) {
-					throw new Error("Invalid SafeVault backup structure. Missing metadata or encrypted store payload.");
+				const meta = data?.metadata;
+				const store = data?.encryptedStore;
+				if (
+					!meta ||
+					typeof meta !== "object" ||
+					!isHex(meta.saltHex, 32) ||
+					meta.params?.algorithm !== "AES-256-GCM" ||
+					!store ||
+					typeof store !== "object" ||
+					!isHex(store.ivHex, 24) ||
+					!isHex(store.ciphertextHex, 2) ||
+					!isHex(store.tagHex, 32)
+				) {
+					throw new Error("Invalid SafeVault backup structure or corrupted cryptographic fields.");
 				}
 
-				localStorage.setItem("safevault_metadata", JSON.stringify(data.metadata));
-				localStorage.setItem("safevault_encrypted_store", JSON.stringify(data.encryptedStore));
+				localStorage.setItem("safevault_metadata", JSON.stringify(meta));
+				localStorage.setItem("safevault_encrypted_store", JSON.stringify(store));
+				clearVaultBackup();
 
-				showToast("Vault restored from backup! Please lock and re-enter master password.", "success");
-				refreshItems();
+				vault.lock();
+				showToast("Vault restored from backup! Enter the backup master password to unlock.", "success");
 			} catch (err: any) {
 				showToast(`Restore failed: ${err.message}`, "warning");
 			}
@@ -1041,7 +1071,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vault, onBack }) => 
 									</div>
 									<div className="flex items-center justify-between gap-2">
 										<code className="text-[11px] font-mono text-purple-300 truncate">
-											{BRIDGE_AUTH_TOKEN}
+											{getBridgeAuthToken() ? `${getBridgeAuthToken().slice(0, 14)}••••••••••••••••` : "Not connected"}
 										</code>
 										<button
 											onClick={copyBridgeToken}
@@ -1062,9 +1092,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vault, onBack }) => 
 											try {
 												await fetch("http://localhost:48920/api/open-folder", {
 													method: "POST",
-													headers: {
-														Authorization: `Bearer ${BRIDGE_AUTH_TOKEN}`,
-													},
+													headers: getBridgeAuthHeaders(),
 												});
 											} catch (e) {
 												console.error("Failed to open extension folder:", e);

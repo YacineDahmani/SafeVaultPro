@@ -2,6 +2,7 @@ import React, { useState, useEffect } from "react";
 import { SafeVaultLogo } from "../components/SafeVaultLogo";
 import { KeyRound, Eye, EyeOff, ShieldCheck, AlertCircle, AlertTriangle, ArrowRight, Trash2, X } from "lucide-react";
 import { calculatePasswordEntropy } from "../../bun/crypto/vaultCrypto";
+import { vaultBackend } from "../../bun/vaultBackendApi";
 import { useWindowVisibility } from "../hooks/useWindowVisibility";
 
 interface UnlockViewProps {
@@ -16,7 +17,7 @@ export const UnlockView: React.FC<UnlockViewProps> = ({ isConfigured, onUnlock }
 	const [isSubmitting, setIsSubmitting] = useState(false);
 	const [errorMsg, setErrorMsg] = useState("");
 	const [failedAttempts, setFailedAttempts] = useState(0);
-	const [cooldown, setCooldown] = useState(0);
+	const [cooldown, setCooldown] = useState(() => vaultBackend.getLockoutRemainingSeconds());
 	const [isShaking, setIsShaking] = useState(false);
 	const [showWipeConfirmModal, setShowWipeConfirmModal] = useState(false);
 
@@ -83,7 +84,11 @@ export const UnlockView: React.FC<UnlockViewProps> = ({ isConfigured, onUnlock }
 		setErrorMsg(msg);
 		triggerShake();
 
-		if (newAttempts >= 3) {
+		const backendRemaining = vaultBackend.getLockoutRemainingSeconds();
+		if (backendRemaining > 0) {
+			setCooldown(backendRemaining);
+			setErrorMsg(`Too many failed attempts. Try again in ${backendRemaining} seconds.`);
+		} else if (newAttempts >= 3) {
 			const penaltySeconds = Math.pow(2, newAttempts - 3) * 10;
 			setCooldown(penaltySeconds);
 			setErrorMsg(`Too many failed attempts. Try again in ${penaltySeconds} seconds.`);

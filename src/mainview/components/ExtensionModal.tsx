@@ -3,6 +3,7 @@ import { X, Puzzle, FolderOpen, Copy, Check } from "lucide-react";
 
 import { useWindowVisibility } from "../hooks/useWindowVisibility";
 import { vaultBackend } from "../../bun/vaultBackendApi";
+import { getBridgeAuthHeaders } from "../utils/bridgeToken";
 
 interface ExtensionModalProps {
 	isOpen: boolean;
@@ -26,7 +27,9 @@ export const ExtensionModal: React.FC<ExtensionModalProps> = ({ isOpen, onClose 
 
 	const checkBridgeStatus = async () => {
 		try {
-			const res = await fetch("http://localhost:48920/api/status");
+			const res = await fetch("http://localhost:48920/api/status", {
+				headers: getBridgeAuthHeaders(),
+			});
 			if (res.ok) {
 				const data = await res.json();
 				setStatus({ connected: true, unlocked: data.unlocked });

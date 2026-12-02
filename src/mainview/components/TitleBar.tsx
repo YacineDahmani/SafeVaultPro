@@ -1,13 +1,12 @@
 import React from "react";
 import { Minus, Square, Copy, X } from "lucide-react";
+import { getBridgeAuthHeaders } from "../utils/bridgeToken";
 
 interface TitleBarProps {
 	isMaximized?: boolean;
 	onMaximizedChange?: (isMax: boolean) => void;
 	minimizeToTray?: boolean;
 }
-
-const BRIDGE_AUTH_TOKEN = "sv_tok_7c9e1b4f2a8d3e6a0b5c9d8e7f2a1b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f01";
 
 export const TitleBar: React.FC<TitleBarProps> = ({ isMaximized = false, onMaximizedChange, minimizeToTray = false }) => {
 	const handleWindowAction = async (action: "minimize" | "maximize" | "close", e?: React.MouseEvent) => {
@@ -17,10 +16,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({ isMaximized = false, onMaxim
 		try {
 			const res = await fetch("http://localhost:48920/api/window-action", {
 				method: "POST",
-				headers: {
-					"Content-Type": "application/json",
-					"Authorization": `Bearer ${BRIDGE_AUTH_TOKEN}`,
-				},
+				headers: getBridgeAuthHeaders({ "Content-Type": "application/json" }),
 				body: JSON.stringify({ action, minimizeToTray }),
 			});
 			if (res.ok) {
