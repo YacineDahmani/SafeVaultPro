@@ -55,6 +55,15 @@ export class VaultBackendAPI {
 	private cachedItems: VaultItem[] = [];
 	private isUnlocked = false;
 	private memoryLockout: LockoutState = { attempts: 0, lockedUntil: 0 };
+	private bridgeAuthToken = "";
+
+	public setBridgeAuthToken(token: string): void {
+		this.bridgeAuthToken = token;
+	}
+
+	public getBridgeAuthToken(): string {
+		return this.bridgeAuthToken;
+	}
 
 	private getLockoutState(): LockoutState {
 		const stored = readLockoutState();
@@ -226,10 +235,11 @@ export class VaultBackendAPI {
 
 	public async openExtensionDirectory(): Promise<boolean> {
 		try {
+			if (!this.bridgeAuthToken) return false;
 			const res = await fetch("http://localhost:48920/api/open-folder", {
 				method: "POST",
 				headers: {
-					Authorization: "Bearer sv_tok_7c9e1b4f2a8d3e6a0b5c9d8e7f2a1b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f01",
+					Authorization: `Bearer ${this.bridgeAuthToken}`,
 				},
 			});
 			if (res.ok) {
@@ -244,7 +254,7 @@ export class VaultBackendAPI {
 
 	public async openExternalUrl(url: string): Promise<boolean> {
 		try {
-			if (!url || typeof url !== "string") return false;
+			if (!this.bridgeAuthToken || !url || typeof url !== "string") return false;
 			let cleanUrl = url.trim();
 			if (!cleanUrl) return false;
 			if (!/^https?:\/\//i.test(cleanUrl)) {
@@ -256,7 +266,7 @@ export class VaultBackendAPI {
 				method: "POST",
 				headers: {
 					"Content-Type": "application/json",
-					Authorization: "Bearer sv_tok_7c9e1b4f2a8d3e6a0b5c9d8e7f2a1b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f01",
+					Authorization: `Bearer ${this.bridgeAuthToken}`,
 				},
 				body: JSON.stringify({ url: cleanUrl }),
 			});

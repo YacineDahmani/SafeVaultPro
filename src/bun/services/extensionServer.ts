@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { vaultBackend } from "../vaultBackendApi";
@@ -20,31 +21,134 @@ import { openInDefaultBrowser, openExtensionFolder } from "./urlOpener";
 
 const PORT = 48920;
 
-let bridgeAuthToken = "sv_tok_7c9e1b4f2a8d3e6a0b5c9d8e7f2a1b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f01";
-
-try {
-	const tokenPath = path.resolve(process.cwd(), "src", "extension", "bridge-token.json");
-	if (fs.existsSync(tokenPath)) {
-		const raw = JSON.parse(fs.readFileSync(tokenPath, "utf-8"));
-		if (raw?.token) bridgeAuthToken = raw.token;
-	}
-} catch (e) {
-	console.warn("[Bridge] Using default token fallback:", e);
-}
-
-function getSettingsFilePath(): string {
+function getAppDataDir(): string {
 	const appDataDir = process.env.LOCALAPPDATA
 		? path.join(process.env.LOCALAPPDATA, "com.safevaultpro.app")
 		: path.join(process.env.HOME || process.cwd(), ".safevaultpro");
 
+	if (!fs.existsSync(appDataDir)) {
+		fs.mkdirSync(appDataDir, { recursive: true, mode: 0o700 });
+	}
+	return appDataDir;
+}
+
+function loadOrGenerateBridgeToken(): string {
+	const appTokenPath = path.join(getAppDataDir(), "bridge-token.json");
+	const extTokenPath = path.resolve(process.cwd(), "src", "extension", "bridge-token.json");
+
+	let token = "";
 	try {
-		if (!fs.existsSync(appDataDir)) {
-			fs.mkdirSync(appDataDir, { recursive: true });
+		if (fs.existsSync(appTokenPath)) {
+			const raw = JSON.parse(fs.readFileSync(appTokenPath, "utf-8"));
+			if (typeof raw?.token === "string" && raw.token.length >= 64 && raw.token.startsWith("sv_tok_")) {
+				token = raw.token;
+			}
 		}
-		return path.join(appDataDir, "user-settings.json");
+	} catch {}
+
+	if (!token) {
+		token = `sv_tok_${crypto.randomBytes(32).toString("hex")}`;
+		try {
+			fs.writeFileSync(appTokenPath, JSON.stringify({ token }, null, 2), { encoding: "utf-8", mode: 0o600 });
+		} catch (e) {
+			console.warn("[Bridge] Failed to persist bridge token:", e);
+		}
+	}
+
+	// Mirror machine-unique token to unpacked extension directory if present
+	try {
+		const extDir = path.dirname(extTokenPath);
+		if (fs.existsSync(extDir)) {
+			fs.writeFileSync(extTokenPath, JSON.stringify({ token }, null, 2), { encoding: "utf-8", mode: 0o600 });
+		}
+	} catch {}
+
+	return token;
+}
+
+const bridgeAuthToken = loadOrGenerateBridgeToken();
+vaultBackend.setBridgeAuthToken(bridgeAuthToken);
+
+export function getBridgeAuthToken(): string {
+	return bridgeAuthToken;
+}
+
+function timingSafeTokenEqual(provided: string, expected: string): boolean {
+	if (!provided || !expected) return false;
+	const a = Buffer.from(provided, "utf-8");
+	const b = Buffer.from(expected, "utf-8");
+	if (a.length !== b.length) return false;
+	return crypto.timingSafeEqual(a, b);
+}
+
+// Single-use short-lived tickets for EventSource (/api/events)
+const sseTickets = new Map<string, number>();
+
+function issueSseTicket(): string {
+	const now = Date.now();
+	for (const [k, exp] of sseTickets) {
+		if (exp <= now) sseTickets.delete(k);
+	}
+	if (sseTickets.size > 64) sseTickets.clear();
+	const ticket = crypto.randomBytes(24).toString("hex");
+	sseTickets.set(ticket, now + 30_000);
+	return ticket;
+}
+
+function consumeSseTicket(ticket: string | null): boolean {
+	if (!ticket) return false;
+	const exp = sseTickets.get(ticket);
+	if (!exp) return false;
+	sseTickets.delete(ticket);
+	return exp > Date.now();
+}
+
+function getSettingsFilePath(): string {
+	try {
+		return path.join(getAppDataDir(), "user-settings.json");
 	} catch {
 		return path.resolve(process.cwd(), "src", "bun", "db", "user-settings.json");
 	}
+}
+
+const ALLOWED_AUTO_LOCK = new Set(["never", "1", "5", "15", "30", "60"]);
+const ALLOWED_LANDING_VIEWS = new Set(["all", "dashboard", "favorites"]);
+
+function sanitizeSettingsPatch(input: unknown): Partial<VaultSettings> {
+	if (!input || typeof input !== "object" || Array.isArray(input)) {
+		throw new Error("Invalid settings payload");
+	}
+	const src = input as Record<string, unknown>;
+	const out: Partial<VaultSettings> = {};
+
+	if (typeof src.autoLockTimeout === "string" && ALLOWED_AUTO_LOCK.has(src.autoLockTimeout)) {
+		out.autoLockTimeout = src.autoLockTimeout as VaultSettings["autoLockTimeout"];
+	}
+	if (typeof src.lockOnSleep === "boolean") out.lockOnSleep = src.lockOnSleep;
+	if (typeof src.lockOnWindowBlur === "boolean") out.lockOnWindowBlur = src.lockOnWindowBlur;
+	if (typeof src.clipboardTimeout === "number" && Number.isFinite(src.clipboardTimeout)) {
+		out.clipboardTimeout = Math.min(Math.max(Math.floor(src.clipboardTimeout), 5), 300);
+	}
+	if (typeof src.wipeClipboardOnLock === "boolean") out.wipeClipboardOnLock = src.wipeClipboardOnLock;
+	if (typeof src.argon2Memory === "number" && Number.isFinite(src.argon2Memory)) {
+		out.argon2Memory = Math.min(Math.max(Math.floor(src.argon2Memory), 16384), 524288);
+	}
+	if (typeof src.argon2Iterations === "number" && Number.isFinite(src.argon2Iterations)) {
+		out.argon2Iterations = Math.min(Math.max(Math.floor(src.argon2Iterations), 2), 20);
+	}
+	if (typeof src.argon2Parallelism === "number" && Number.isFinite(src.argon2Parallelism)) {
+		out.argon2Parallelism = Math.min(Math.max(Math.floor(src.argon2Parallelism), 1), 8);
+	}
+	if (typeof src.defaultLandingView === "string" && ALLOWED_LANDING_VIEWS.has(src.defaultLandingView)) {
+		out.defaultLandingView = src.defaultLandingView as VaultSettings["defaultLandingView"];
+	}
+	if (typeof src.autoBackupEnabled === "boolean") out.autoBackupEnabled = src.autoBackupEnabled;
+	if (src.lastBackupTimestamp === null || (typeof src.lastBackupTimestamp === "number" && Number.isFinite(src.lastBackupTimestamp))) {
+		out.lastBackupTimestamp = src.lastBackupTimestamp;
+	}
+	if (typeof src.minimizeToTray === "boolean") out.minimizeToTray = src.minimizeToTray;
+
+	return out;
 }
 
 const SETTINGS_FILE_PATH = getSettingsFilePath();
@@ -87,6 +191,15 @@ export function broadcastSSE(data: any) {
 	}
 }
 
+const MULTI_TENANT_OR_SLD_SUFFIXES = new Set([
+	"co.uk", "org.uk", "gov.uk", "ac.uk", "com.dz", "edu.dz", "gov.dz",
+	"com.au", "net.au", "co.nz", "co.jp", "com.br", "co.in", "com.mx",
+	"com.tr", "co.za", "com.sg", "com.hk", "com.tw", "com.cn", "com.ar",
+	"github.io", "gitlab.io", "vercel.app", "netlify.app", "herokuapp.com",
+	"pages.dev", "workers.dev", "web.app", "firebaseapp.com", "appspot.com",
+	"amazonaws.com", "azurewebsites.net", "onrender.com", "railway.app", "fly.dev",
+]);
+
 function extractBaseDomain(rawUrlOrHost: string): string {
 	if (!rawUrlOrHost) return "";
 	const clean = rawUrlOrHost
@@ -97,10 +210,8 @@ function extractBaseDomain(rawUrlOrHost: string): string {
 		.split(":")[0];
 	const parts = clean.split(".");
 	if (parts.length <= 2) return clean;
-	// Handle standard second-level domains like co.uk, com.au, com.dz
-	const sldList = ["co.uk", "org.uk", "gov.uk", "ac.uk", "com.dz", "edu.dz", "gov.dz", "com.au", "net.au", "co.nz", "co.jp"];
 	const lastTwo = parts.slice(-2).join(".");
-	if (sldList.includes(lastTwo) && parts.length >= 3) {
+	if (MULTI_TENANT_OR_SLD_SUFFIXES.has(lastTwo) && parts.length >= 3) {
 		return parts.slice(-3).join(".");
 	}
 	return parts.slice(-2).join(".");
@@ -117,10 +228,19 @@ const AUTH_ALIAS_CLUSTERS: string[][] = [
 	["dzds.dz", "sso.dzds.dz", "app.dzairdigitalservices.dz", "dzairdigitalservices.dz"],
 ];
 
-function matchDomain(itemUrl: string | undefined, domain: string): boolean {
+function matchDomain(itemUrl: string | undefined, domain: string, requestProtocol = ""): boolean {
 	if (!itemUrl || !domain) return false;
 	const cleanDomain = domain.toLowerCase().replace(/^(https?:\/\/)?(www\.)?/, "").split("/")[0].split(":")[0];
 	const cleanItemUrl = itemUrl.toLowerCase().replace(/^(https?:\/\/)?(www\.)?/, "").split("/")[0].split(":")[0];
+
+	if (!cleanDomain || !cleanItemUrl) return false;
+
+	// Never serve credentials stored for HTTPS to an insecure HTTP page (except localhost)
+	const itemIsHttps = /^https:\/\//i.test(itemUrl.trim()) || !/^http:\/\//i.test(itemUrl.trim());
+	const isLocal = cleanDomain === "localhost" || cleanDomain === "127.0.0.1";
+	if (requestProtocol === "http:" && itemIsHttps && !isLocal) {
+		return false;
+	}
 
 	if (cleanItemUrl === cleanDomain) return true;
 	if (cleanItemUrl.endsWith("." + cleanDomain) || cleanDomain.endsWith("." + cleanItemUrl)) return true;
@@ -129,7 +249,6 @@ function matchDomain(itemUrl: string | undefined, domain: string): boolean {
 	const base2 = extractBaseDomain(cleanItemUrl);
 	if (base1 && base2 && base1 === base2) return true;
 
-	// Check auth clusters
 	for (const cluster of AUTH_ALIAS_CLUSTERS) {
 		const inCluster1 = cluster.some((c) => cleanDomain === c || cleanDomain.endsWith("." + c) || base1 === c);
 		const inCluster2 = cluster.some((c) => cleanItemUrl === c || cleanItemUrl.endsWith("." + c) || base2 === c);
@@ -139,15 +258,16 @@ function matchDomain(itemUrl: string | undefined, domain: string): boolean {
 	return false;
 }
 
+const PINNED_EXTENSION_ID = process.env.SAFEVAULT_EXTENSION_ID?.trim() || "";
+
 function isAllowedOrigin(origin: string | null): boolean {
-	if (!origin) return true; // Direct non-browser callers (e.g. extension background service worker or local process)
-	if (
-		origin.startsWith("chrome-extension://") ||
-		origin.startsWith("moz-extension://") ||
-		origin.startsWith("views://") ||
-		origin === "http://localhost:5173" ||
-		origin === "http://127.0.0.1:5173"
-	) {
+	if (!origin) return true;
+	if (origin.startsWith("views://")) return true;
+	if (origin.startsWith("chrome-extension://") || origin.startsWith("moz-extension://")) {
+		if (!PINNED_EXTENSION_ID) return true;
+		return origin === `chrome-extension://${PINNED_EXTENSION_ID}` || origin === `moz-extension://${PINNED_EXTENSION_ID}`;
+	}
+	if (process.env.NODE_ENV !== "production" && (origin === "http://localhost:5173" || origin === "http://127.0.0.1:5173")) {
 		return true;
 	}
 	return false;
@@ -165,14 +285,9 @@ function handleCors(req?: Request): Headers {
 }
 
 function isAuthorized(req: Request): boolean {
-	const origin = req.headers.get("Origin");
-	// Internal desktop webview origins
-	if (origin && (origin.startsWith("views://") || origin === "http://localhost:5173" || origin === "http://127.0.0.1:5173")) {
-		return true;
-	}
 	const authHeader = req.headers.get("Authorization") || req.headers.get("X-SafeVault-Token") || "";
 	const token = authHeader.replace(/^Bearer\s+/i, "").trim();
-	return Boolean(token && token === bridgeAuthToken);
+	return timingSafeTokenEqual(token, bridgeAuthToken);
 }
 
 export function startExtensionServer() {
@@ -199,43 +314,9 @@ export function startExtensionServer() {
 					return new Response(null, { headers, status: 204 });
 				}
 
-				// Sync endpoint called by UI when locking/unlocking/updating secrets
-				if (url.pathname === "/api/sync" && req.method === "POST") {
-					if (!isAuthorized(req)) {
-						return new Response(JSON.stringify({ success: false, error: "Unauthorized" }), { headers, status: 401 });
-					}
-					try {
-						const body = (await req.json()) as { unlocked?: boolean; items?: VaultItem[] };
-						if (typeof body.unlocked === "boolean") {
-							syncedUnlocked = body.unlocked;
-							updateTrayStatus(body.unlocked);
-							if (body.unlocked && Array.isArray(body.items)) {
-								// Preserve any pending extension items that haven't been persisted to body.items yet
-								const pendingIds = new Set(pendingAppItems.map((p) => p.id));
-								const unpersisted = syncedItems.filter(
-									(i) => pendingIds.has(i.id) && !body.items!.some((bi) => bi.id === i.id)
-								);
-								syncedItems = [...unpersisted, ...body.items];
-							} else if (!body.unlocked) {
-								syncedItems = [];
-							}
-						}
-						return new Response(
-							JSON.stringify({
-								success: true,
-								unlocked: syncedUnlocked,
-								pendingItems: pendingAppItems,
-							}),
-							{ headers }
-						);
-					} catch (e) {
-						return new Response(JSON.stringify({ success: false, error: "Invalid payload" }), { headers, status: 400 });
-					}
-				}
-
-				// SSE event stream for live real-time sync with SafeVaultPro desktop app
+				// SSE event stream accepts either Bearer token or a single-use ticket from /api/events-ticket
 				if (url.pathname === "/api/events" && req.method === "GET") {
-					if (!isAuthorized(req)) {
+					if (!isAuthorized(req) && !consumeSseTicket(url.searchParams.get("ticket"))) {
 						return new Response(JSON.stringify({ success: false, error: "Unauthorized" }), { headers, status: 401 });
 					}
 					let clientController: ReadableStreamDefaultController<Uint8Array>;
@@ -259,11 +340,53 @@ export function startExtensionServer() {
 					return new Response(stream, { headers: sseHeaders });
 				}
 
+				// Centralized authentication gate: every remaining endpoint requires a valid Bearer token
+				if (!isAuthorized(req)) {
+					return new Response(
+						JSON.stringify({ success: false, error: "Unauthorized" }),
+						{ headers, status: 401 }
+					);
+				}
+
+				if (url.pathname === "/api/events-ticket" && req.method === "POST") {
+					return new Response(
+						JSON.stringify({ success: true, ticket: issueSseTicket() }),
+						{ headers }
+					);
+				}
+
+				// Sync endpoint called by UI when locking/unlocking/updating secrets
+				if (url.pathname === "/api/sync" && req.method === "POST") {
+					try {
+						const body = (await req.json()) as { unlocked?: boolean; items?: VaultItem[] };
+						if (typeof body.unlocked === "boolean") {
+							syncedUnlocked = body.unlocked;
+							updateTrayStatus(body.unlocked);
+							if (body.unlocked && Array.isArray(body.items)) {
+								const pendingIds = new Set(pendingAppItems.map((p) => p.id));
+								const unpersisted = syncedItems.filter(
+									(i) => pendingIds.has(i.id) && !body.items!.some((bi) => bi.id === i.id)
+								);
+								syncedItems = [...unpersisted, ...body.items];
+							} else if (!body.unlocked) {
+								syncedItems = [];
+							}
+						}
+						return new Response(
+							JSON.stringify({
+								success: true,
+								unlocked: syncedUnlocked,
+								pendingItems: pendingAppItems,
+							}),
+							{ headers }
+						);
+					} catch (e) {
+						return new Response(JSON.stringify({ success: false, error: "Invalid payload" }), { headers, status: 400 });
+					}
+				}
+
 				// Pending items endpoint for desktop app to query queued credentials
 				if (url.pathname === "/api/pending-items" && req.method === "GET") {
-					if (!isAuthorized(req)) {
-						return new Response(JSON.stringify({ success: false, error: "Unauthorized" }), { headers, status: 401 });
-					}
 					const isUnlockedNow = vaultBackend.getUnlockStatus() || syncedUnlocked;
 					if (!isUnlockedNow) {
 						return new Response(
@@ -279,9 +402,6 @@ export function startExtensionServer() {
 
 				// Acknowledge that desktop app has encrypted and saved pending items
 				if (url.pathname === "/api/ack-pending" && req.method === "POST") {
-					if (!isAuthorized(req)) {
-						return new Response(JSON.stringify({ success: false, error: "Unauthorized" }), { headers, status: 401 });
-					}
 					try {
 						const body = (await req.json()) as { ids?: string[] };
 						if (Array.isArray(body.ids)) {
@@ -345,7 +465,7 @@ export function startExtensionServer() {
 						return new Response(JSON.stringify({ success: true, isMaximized: isMax }), { headers });
 					} catch (e) {
 						console.error("[WindowAction] Error:", e);
-						return new Response(JSON.stringify({ success: false, error: String(e) }), { headers, status: 400 });
+						return new Response(JSON.stringify({ success: false, error: "Invalid window action" }), { headers, status: 400 });
 					}
 				}
 
@@ -356,8 +476,8 @@ export function startExtensionServer() {
 					}
 					if (req.method === "POST") {
 						try {
-							const body = (await req.json()) as Partial<VaultSettings>;
-							const updated = saveSettingsToDisk(body);
+							const sanitized = sanitizeSettingsPatch(await req.json());
+							const updated = saveSettingsToDisk(sanitized);
 							return new Response(JSON.stringify({ success: true, settings: updated }), { headers });
 						} catch (e) {
 							return new Response(JSON.stringify({ success: false, error: "Invalid settings payload" }), { headers, status: 400 });
@@ -390,10 +510,7 @@ export function startExtensionServer() {
 				}
 
 				// Open extension directory in OS file manager endpoint
-				if (url.pathname === "/api/open-folder") {
-					if (!isAuthorized(req)) {
-						return new Response(JSON.stringify({ success: false, error: "Unauthorized" }), { headers, status: 401 });
-					}
+				if (url.pathname === "/api/open-folder" && req.method === "POST") {
 					const opened = openExtensionFolder();
 					return new Response(
 						JSON.stringify({ success: opened }),
@@ -401,21 +518,13 @@ export function startExtensionServer() {
 					);
 				}
 
-				// Open URL in system default browser endpoint
-				if (url.pathname === "/api/open-url" && (req.method === "POST" || req.method === "GET")) {
-					if (!isAuthorized(req)) {
-						return new Response(JSON.stringify({ success: false, error: "Unauthorized" }), { headers, status: 401 });
-					}
+				// Open URL in system default browser endpoint (POST only)
+				if (url.pathname === "/api/open-url" && req.method === "POST") {
 					let targetUrl = "";
-					if (req.method === "POST") {
-						try {
-							const body = (await req.json()) as { url?: string };
-							targetUrl = body.url || "";
-						} catch {}
-					}
-					if (!targetUrl) {
-						targetUrl = url.searchParams.get("url") || "";
-					}
+					try {
+						const body = (await req.json()) as { url?: string };
+						targetUrl = body.url || "";
+					} catch {}
 					const opened = openInDefaultBrowser(targetUrl);
 					return new Response(
 						JSON.stringify({ success: opened }),
@@ -423,11 +532,22 @@ export function startExtensionServer() {
 					);
 				}
 
+				const isUnlocked = vaultBackend.getUnlockStatus() || syncedUnlocked;
+
+				// All secret-handling endpoints require the vault to be unlocked
+				if (!isUnlocked) {
+					return new Response(
+						JSON.stringify({
+							success: false,
+							error: "Vault is locked. Please unlock SafeVaultPro application.",
+							unlocked: false,
+						}),
+						{ headers, status: 401 }
+					);
+				}
+
 				// Auto-save password endpoint called by browser extension on registration/submit
 				if (url.pathname === "/api/save-password" && req.method === "POST") {
-					if (!isAuthorized(req)) {
-						return new Response(JSON.stringify({ success: false, error: "Unauthorized" }), { headers, status: 401 });
-					}
 					try {
 						const body = (await req.json()) as {
 							id?: string;
@@ -438,7 +558,7 @@ export function startExtensionServer() {
 							notes?: string;
 						};
 
-						if (!body.password) {
+						if (!body.password || typeof body.password !== "string") {
 							return new Response(
 								JSON.stringify({ success: false, error: "Password is required" }),
 								{ headers, status: 400 }
@@ -448,22 +568,29 @@ export function startExtensionServer() {
 						const cleanDomain = (body.url || "")
 							.toLowerCase()
 							.replace(/^(https?:\/\/)?(www\.)?/, "")
-							.split("/")[0];
+							.split("/")[0]
+							.split(":")[0];
 
 						const itemTitle = body.title || (cleanDomain ? `${cleanDomain} Account` : "Saved Login");
 
-						// Check if an existing item for this domain + username or id already exists
 						const allItems = syncedItems.length > 0 ? syncedItems : (vaultBackend.getUnlockStatus() ? vaultBackend.getItems() : []);
-						const existingItem = body.id
-							? allItems.find((i) => i.id === body.id)
-							: allItems.find(
-									(i) =>
-										i.type === "password" &&
-										((i as any).username || "").toLowerCase() === (body.username || "").toLowerCase() &&
-										((i as any).url || "").toLowerCase().includes(cleanDomain)
-								);
+						let existingItem: VaultItem | undefined;
+						if (body.id) {
+							const byId = allItems.find((i) => i.id === body.id && i.type === "password");
+							if (byId && (!(byId as any).url || (cleanDomain && matchDomain((byId as any).url, cleanDomain)))) {
+								existingItem = byId;
+							}
+						}
+						if (!existingItem && cleanDomain) {
+							existingItem = allItems.find(
+								(i) =>
+									i.type === "password" &&
+									((i as any).username || "").toLowerCase() === (body.username || "").toLowerCase() &&
+									matchDomain((i as any).url, cleanDomain)
+							);
+						}
 
-						const itemId = body.id || (existingItem ? existingItem.id : `ext-item-${Date.now()}`);
+						const itemId = existingItem ? existingItem.id : `ext-item-${Date.now()}`;
 
 						const itemToSave = {
 							id: itemId,
@@ -479,14 +606,11 @@ export function startExtensionServer() {
 							updatedAt: Date.now(),
 						};
 
-						const isCurrentlyUnlocked = vaultBackend.getUnlockStatus() || syncedUnlocked;
-
 						let savedItem = itemToSave;
 						if (vaultBackend.getUnlockStatus()) {
 							savedItem = await vaultBackend.saveItem(itemToSave);
 						}
 
-						// Update synced items cache
 						const idx = syncedItems.findIndex((i) => i.id === itemId);
 						if (idx >= 0) {
 							syncedItems[idx] = savedItem;
@@ -494,7 +618,6 @@ export function startExtensionServer() {
 							syncedItems.unshift(savedItem);
 						}
 
-						// Add to pending queue so the desktop app encrypts and persists it
 						const pIdx = pendingAppItems.findIndex((i) => i.id === itemId);
 						if (pIdx >= 0) {
 							pendingAppItems[pIdx] = savedItem;
@@ -502,7 +625,6 @@ export function startExtensionServer() {
 							pendingAppItems.push(savedItem);
 						}
 
-						// Broadcast live event to connected desktop app
 						broadcastSSE({
 							type: "ITEM_SAVED",
 							item: savedItem,
@@ -511,7 +633,7 @@ export function startExtensionServer() {
 						return new Response(
 							JSON.stringify({
 								success: true,
-								queued: !isCurrentlyUnlocked,
+								queued: false,
 								item: savedItem,
 							}),
 							{ headers }
@@ -519,36 +641,16 @@ export function startExtensionServer() {
 					} catch (err: any) {
 						console.error("[SavePassword] Error saving item:", err);
 						return new Response(
-							JSON.stringify({ success: false, error: err.message || "Failed to save item" }),
+							JSON.stringify({ success: false, error: "Failed to save item" }),
 							{ headers, status: 500 }
 						);
 					}
 				}
 
-				if (!isAuthorized(req)) {
-					return new Response(
-						JSON.stringify({ success: false, error: "Unauthorized" }),
-						{ headers, status: 401 }
-					);
-				}
-
-				const isUnlocked = vaultBackend.getUnlockStatus() || syncedUnlocked;
-
-				// All other endpoints require unlock
-				if (!isUnlocked) {
-					return new Response(
-						JSON.stringify({
-							success: false,
-							error: "Vault is locked. Please unlock SafeVaultPro application.",
-							unlocked: false,
-						}),
-						{ headers, status: 401 }
-					);
-				}
-
 				// Query endpoint (matches items for domain, query term, or field type)
 				if (url.pathname === "/api/query") {
 					const domain = url.searchParams.get("domain") || "";
+					const protocol = url.searchParams.get("protocol") || "";
 					const query = url.searchParams.get("q") || "";
 					const typeFilter = url.searchParams.get("type") || "all";
 					const fieldType = url.searchParams.get("fieldType") || "";
@@ -563,7 +665,6 @@ export function startExtensionServer() {
 							return searchTarget.includes(cleanQ);
 						});
 					} else if (fieldType && (fieldType.startsWith("card_") || fieldType === "card")) {
-						// Focused on a credit card payment field -> ONLY return payment cards (exclude ID/Passport/Driver license)
 						const cards = allItems.filter(
 							(i) =>
 								i.type === "card" &&
@@ -571,42 +672,31 @@ export function startExtensionServer() {
 								(i as any).subtype !== "id_card" &&
 								(i as any).subtype !== "drivers_license"
 						);
-						const domainCards = cards.filter((i) => (i as any).url && matchDomain((i as any).url, domain));
+						const domainCards = cards.filter((i) => (i as any).url && matchDomain((i as any).url, domain, protocol));
 						matches = domainCards.length > 0 ? domainCards : cards;
 					} else if (fieldType === "totp") {
-						// Focused on 2FA code field
 						matches = allItems.filter((i) => i.type === "totp");
 					} else if (fieldType === "identity_docs" || fieldType === "document") {
-						// Dedicated Identity Documents (Strictly ID cards and Passports only - NEVER personal profiles)
 						matches = allItems.filter(
 							(i) => i.type === "card" && ((i as any).subtype === "id_card" || (i as any).subtype === "passport")
 						);
 					} else if (fieldType === "personal") {
-						// Focused strictly on personal profile info
 						matches = allItems.filter((i) => i.type === "personal_info");
 					} else if (domain) {
-						// Standard domain match for logins/passwords + universal personal info
 						matches = allItems.filter((item) => {
-							if (typeFilter === "all" && item.type === "personal_info") {
+							if (item.type === "password" && matchDomain(item.url, domain, protocol)) {
 								return true;
 							}
-							if (item.type === "password" && matchDomain(item.url, domain)) {
-								return true;
-							}
-							if ((item as any).url && matchDomain((item as any).url, domain)) {
+							if ((item as any).url && matchDomain((item as any).url, domain, protocol)) {
 								return true;
 							}
 							if (typeFilter !== "password" && typeFilter !== "all") {
 								return item.type === typeFilter;
 							}
-							const searchTarget = `${item.title} ${(item as any).username || ""} ${(item as any).issuer || ""}`.toLowerCase();
-							const cleanD = domain.toLowerCase().replace(/^(https?:\/\/)?(www\.)?/, "").split("/")[0].split(":")[0];
-							const baseD = extractBaseDomain(cleanD);
-							const rootKeyword = baseD ? baseD.split(".")[0] : "";
-							return searchTarget.includes(cleanD) || (rootKeyword.length >= 3 && searchTarget.includes(rootKeyword));
+							return false;
 						});
 					} else {
-						matches = allItems;
+						matches = [];
 					}
 
 					return new Response(
@@ -620,22 +710,38 @@ export function startExtensionServer() {
 					);
 				}
 
-				// Live TOTP endpoint
-				if (url.pathname === "/api/totp") {
-					const secret = url.searchParams.get("secret");
-					if (!secret) {
+				// Live TOTP endpoint (POST JSON body so secrets never appear in URL query strings)
+				if (url.pathname === "/api/totp" && req.method === "POST") {
+					try {
+						const body = (await req.json()) as { itemId?: string; secret?: string };
+						let secret = body.secret || "";
+						if (body.itemId) {
+							const allItems = syncedItems.length > 0 ? syncedItems : vaultBackend.getItems();
+							const item = allItems.find((i) => i.id === body.itemId && i.type === "totp");
+							if (item && item.type === "totp") {
+								secret = item.secret;
+							}
+						}
+						if (!secret) {
+							return new Response(
+								JSON.stringify({ success: false, error: "Missing TOTP itemId or secret" }),
+								{ headers, status: 400 }
+							);
+						}
+						const totpInfo = vaultBackend.getTotp(secret);
+						return new Response(JSON.stringify({ success: true, ...totpInfo }), { headers });
+					} catch {
 						return new Response(
-							JSON.stringify({ success: false, error: "Missing secret parameter" }),
+							JSON.stringify({ success: false, error: "Invalid TOTP payload" }),
 							{ headers, status: 400 }
 						);
 					}
-					const totpInfo = vaultBackend.getTotp(secret);
-					return new Response(JSON.stringify({ success: true, ...totpInfo }), { headers });
 				}
 
 				// Password generator endpoint
 				if (url.pathname === "/api/generate") {
-					const length = parseInt(url.searchParams.get("length") || "16", 10);
+					const rawLength = parseInt(url.searchParams.get("length") || "16", 10);
+					const length = Number.isFinite(rawLength) ? Math.min(Math.max(rawLength, 8), 128) : 16;
 					const useUppercase = url.searchParams.get("uppercase") !== "false";
 					const useNumbers = url.searchParams.get("numbers") !== "false";
 					const useSymbols = url.searchParams.get("symbols") !== "false";
