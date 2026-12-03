@@ -136,12 +136,24 @@ function getRandomChar(charset: string): string {
 	}
 }
 
+function getRandomInt(maxExclusive: number): number {
+	const buf = new Uint32Array(1);
+	const maxValid = 0x100000000 - (0x100000000 % maxExclusive);
+	while (true) {
+		crypto.getRandomValues(buf);
+		if (buf[0] < maxValid) {
+			return buf[0] % maxExclusive;
+		}
+	}
+}
+
 export function generatePassword(options?: {
 	length?: number;
 	uppercase?: boolean;
 	lowercase?: boolean;
 	numbers?: boolean;
 	symbols?: boolean;
+	excludeAmbiguous?: boolean;
 }): string {
 	const rawLength = Number.isFinite(options?.length) ? Math.floor(options!.length!) : 20;
 	const length = Math.min(Math.max(rawLength, 8), 128);
@@ -149,11 +161,15 @@ export function generatePassword(options?: {
 	const lowercase = options?.lowercase ?? true;
 	const numbers = options?.numbers ?? true;
 	const symbols = options?.symbols ?? true;
+	const excludeAmbiguous = options?.excludeAmbiguous ?? false;
 
-	const LOWERCASE = "abcdefghijklmnopqrstuvwxyz";
-	const UPPERCASE = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-	const NUMBERS = "0123456789";
-	const SYMBOLS = "!@#$%^&*()_+-=[]{}|;:,.<>?";
+	const filterAmbiguous = (chars: string) =>
+		excludeAmbiguous ? chars.replace(/[0O1lI|`'"]/g, "") : chars;
+
+	const LOWERCASE = filterAmbiguous("abcdefghijklmnopqrstuvwxyz");
+	const UPPERCASE = filterAmbiguous("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+	const NUMBERS = filterAmbiguous("0123456789");
+	const SYMBOLS = filterAmbiguous("!@#$%^&*()_+-=[]{}|;:,.<>?");
 
 	let charset = "";
 	const requiredChars: string[] = [];
@@ -186,25 +202,72 @@ export function generatePassword(options?: {
 		resultChars.push(getRandomChar(charset));
 	}
 
-	// Cryptographic Fisher-Yates shuffle with 32-bit unbiased rejection sampling
-	const randIndexBuf = new Uint32Array(1);
 	for (let i = resultChars.length - 1; i > 0; i--) {
-		const range = i + 1;
-		const maxValid = 0x100000000 - (0x100000000 % range);
-		let j: number;
-		while (true) {
-			crypto.getRandomValues(randIndexBuf);
-			if (randIndexBuf[0] < maxValid) {
-				j = randIndexBuf[0] % range;
-				break;
-			}
-		}
+		const j = getRandomInt(i + 1);
 		const temp = resultChars[i];
 		resultChars[i] = resultChars[j];
 		resultChars[j] = temp;
 	}
 
 	return resultChars.join("");
+}
+
+const PASSPHRASE_WORDS = [
+	"amber", "anchor", "anvil", "apple", "arctic", "arrow", "atlas", "autumn",
+	"badger", "bamboo", "banjo", "barge", "basalt", "beacon", "berry", "birch",
+	"bison", "blade", "blizzard", "bloom", "boulder", "branch", "breeze", "bridge",
+	"bronze", "brook", "cabin", "cactus", "canyon", "cargo", "cedar", "chalk",
+	"cider", "cipher", "citadel", "cliff", "cloud", "clover", "cobalt", "comet",
+	"compass", "copper", "coral", "crane", "crater", "creek", "crest", "crimson",
+	"crystal", "cypress", "dagger", "dawn", "delta", "desert", "dolphin", "drift",
+	"dune", "eagle", "echo", "elm", "ember", "emerald", "falcon", "fern",
+	"fjord", "flint", "forest", "forge", "fossil", "fox", "frost", "galaxy",
+	"garnet", "geyser", "glacier", "granite", "grove", "harbor", "harvest", "hawk",
+	"hazel", "hearth", "helium", "heron", "horizon", "indigo", "iris", "iron",
+	"island", "ivory", "jade", "jaguar", "jasper", "juniper", "kayak", "kelp",
+	"kestrel", "kindle", "lagoon", "lantern", "larch", "laurel", "lava", "lemon",
+	"lichen", "linden", "lotus", "lunar", "lynx", "magnet", "mango", "maple",
+	"marble", "marsh", "meadow", "mercury", "mesa", "meteor", "mint", "mist",
+	"monarch", "moss", "nebula", "nectar", "nickel", "north", "nutmeg", "oak",
+	"oasis", "obsidian", "ocean", "olive", "onyx", "opal", "orbit", "orchid",
+	"osprey", "otter", "oxide", "palm", "panther", "pebble", "pelican", "pepper",
+	"pine", "planet", "plaza", "plume", "polar", "poplar", "prairie", "prism",
+	"pulse", "quartz", "quiver", "radish", "rain", "raven", "reef", "ridge",
+	"river", "robin", "rocket", "saffron", "sage", "salmon", "sand", "sapphire",
+	"saturn", "scarlet", "sequoia", "shadow", "shale", "shell", "sierra", "silver",
+	"slate", "smoke", "solar", "sparrow", "spruce", "star", "steel", "stone",
+	"storm", "summit", "sunset", "swift", "talon", "tangerine", "thistle", "thunder",
+	"timber", "topaz", "torch", "trail", "trident", "tundra", "turbine", "umber",
+	"valley", "vapor", "velvet", "verdict", "vertex", "violet", "volcano", "walnut",
+	"wave", "willow", "wind", "winter", "wolf", "zenith", "zephyr", "zinc",
+];
+
+export function generatePassphrase(options?: {
+	wordCount?: number;
+	separator?: string;
+	capitalize?: boolean;
+	includeNumber?: boolean;
+}): string {
+	const count = Math.min(Math.max(Math.floor(options?.wordCount ?? 5), 3), 10);
+	const separator = options?.separator ?? "-";
+	const capitalize = options?.capitalize ?? true;
+	const includeNumber = options?.includeNumber ?? true;
+
+	const words: string[] = [];
+	for (let i = 0; i < count; i++) {
+		let word = PASSPHRASE_WORDS[getRandomInt(PASSPHRASE_WORDS.length)];
+		if (capitalize) {
+			word = word[0].toUpperCase() + word.slice(1);
+		}
+		words.push(word);
+	}
+
+	if (includeNumber) {
+		const idx = getRandomInt(words.length);
+		words[idx] = `${words[idx]}${getRandomInt(90) + 10}`;
+	}
+
+	return words.join(separator);
 }
 
 export function calculatePasswordEntropy(password: string): number {
@@ -217,4 +280,67 @@ export function calculatePasswordEntropy(password: string): number {
 
 	if (poolSize === 0) return 0;
 	return Math.round(password.length * Math.log2(poolSize));
+}
+
+export interface PasswordStrengthResult {
+	bits: number;
+	level: 1 | 2 | 3 | 4;
+	label: "Weak" | "Fair" | "Strong" | "Very Strong";
+	color: string;
+	bg: string;
+}
+
+export function evaluatePasswordStrength(password: string): PasswordStrengthResult {
+	const bits = calculatePasswordEntropy(password);
+	if (bits >= 80) {
+		return { bits, level: 4, label: "Very Strong", color: "text-emerald-300", bg: "bg-emerald-500" };
+	}
+	if (bits >= 60) {
+		return { bits, level: 3, label: "Strong", color: "text-emerald-400", bg: "bg-emerald-400" };
+	}
+	if (bits >= 40) {
+		return { bits, level: 2, label: "Fair", color: "text-amber-400", bg: "bg-amber-500" };
+	}
+	return { bits, level: 1, label: "Weak", color: "text-red-400", bg: "bg-red-500" };
+}
+
+const COMMON_PASSWORDS = new Set([
+	"123456", "password", "12345678", "qwerty", "123456789", "12345", "1234",
+	"111111", "1234567", "dragon", "123123", "baseball", "abc123", "football",
+	"monkey", "letmein", "shadow", "master", "666666", "qwertyuiop", "123321",
+	"mustang", "1234567890", "michael", "654321", "superman", "1qaz2wsx",
+	"7777777", "121212", "000000", "qazwsx", "123qwe", "killer", "trustno1",
+	"jordan", "jennifer", "zxcvbnm", "asdfgh", "hunter", "buster", "soccer",
+	"harley", "batman", "andrew", "tigger", "sunshine", "iloveyou", "2000",
+	"charlie", "robert", "thomas", "hockey", "ranger", "daniel", "starwars",
+	"klaster", "112233", "george", "computer", "michelle", "jessica", "pepper",
+	"1111", "zxcvbn", "555555", "11111111", "131313", "freedom", "777777",
+	"pass", "maggie", "159753", "aaaaaa", "ginger", "princess", "joshua",
+	"cheese", "amanda", "summer", "love", "ashley", "nicole", "chelsea",
+	"biteme", "matthew", "access", "yankees", "987654321", "dallas", "austin",
+	"thunder", "taylor", "matrix", "admin", "admin123", "root", "toor",
+	"welcome", "welcome1", "p@ssw0rd", "passw0rd", "password1", "password123",
+	"qwerty123", "changeme", "default", "guest", "test1234", "secret",
+]);
+
+const KEYBOARD_WALKS = ["qwerty", "asdfgh", "zxcvbn", "123456", "098765", "qazwsx", "1qaz2wsx"];
+
+export function detectPasswordPatternIssues(password: string): string[] {
+	if (!password) return [];
+	const issues: string[] = [];
+	const lower = password.toLowerCase();
+
+	if (COMMON_PASSWORDS.has(lower)) {
+		issues.push("Common breached password");
+	}
+	if (KEYBOARD_WALKS.some((walk) => lower.includes(walk))) {
+		issues.push("Keyboard sequence");
+	}
+	if (/(.)\1{3,}/.test(password)) {
+		issues.push("Repeated characters");
+	}
+	if (/(?:19[5-9]\d|20[0-3]\d)/.test(password) && password.length < 14) {
+		issues.push("Contains year pattern");
+	}
+	return issues;
 }

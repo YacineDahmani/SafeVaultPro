@@ -495,15 +495,16 @@ export function startExtensionServer() {
 					}
 				}
 
-				// Status endpoint
 				if (url.pathname === "/api/status") {
 					const isUnlocked = vaultBackend.getUnlockStatus() || syncedUnlocked;
 					const isConfigured = vaultBackend.isConfigured() || syncedUnlocked;
+					const extensionPath = path.resolve(process.cwd(), "src", "extension");
 					return new Response(
 						JSON.stringify({
 							success: true,
 							unlocked: isUnlocked,
 							isConfigured,
+							extensionPath,
 						}),
 						{ headers }
 					);

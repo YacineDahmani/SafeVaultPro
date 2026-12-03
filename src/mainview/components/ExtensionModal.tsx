@@ -1,6 +1,5 @@
 import React, { useState, useEffect } from "react";
 import { X, Puzzle, FolderOpen, Copy, Check } from "lucide-react";
-
 import { useWindowVisibility } from "../hooks/useWindowVisibility";
 import { vaultBackend } from "../../bun/vaultBackendApi";
 import { getBridgeAuthHeaders } from "../utils/bridgeToken";
@@ -12,11 +11,19 @@ interface ExtensionModalProps {
 
 export const ExtensionModal: React.FC<ExtensionModalProps> = ({ isOpen, onClose }) => {
 	const [copiedPath, setCopiedPath] = useState(false);
+	const [extPath, setExtPath] = useState<string>("");
 	const [status, setStatus] = useState<{ connected: boolean; unlocked: boolean } | null>(null);
 	const [isOpeningFolder, setIsOpeningFolder] = useState(false);
 	const { isVisible } = useWindowVisibility();
 
-	const extPath = "d:\\repos\\SafeVaultPro\\src\\extension";
+	useEffect(() => {
+		if (!isOpen) return;
+		const onKeyDown = (e: KeyboardEvent) => {
+			if (e.key === "Escape") onClose();
+		};
+		window.addEventListener("keydown", onKeyDown);
+		return () => window.removeEventListener("keydown", onKeyDown);
+	}, [isOpen, onClose]);
 
 	useEffect(() => {
 		if (!isOpen || !isVisible) return;
@@ -32,7 +39,10 @@ export const ExtensionModal: React.FC<ExtensionModalProps> = ({ isOpen, onClose 
 			});
 			if (res.ok) {
 				const data = await res.json();
-				setStatus({ connected: true, unlocked: data.unlocked });
+				setStatus({ connected: true, unlocked: Boolean(data.unlocked) });
+				if (typeof data.extensionPath === "string" && data.extensionPath) {
+					setExtPath(data.extensionPath);
+				}
 			} else {
 				setStatus({ connected: false, unlocked: false });
 			}
@@ -42,6 +52,7 @@ export const ExtensionModal: React.FC<ExtensionModalProps> = ({ isOpen, onClose 
 	};
 
 	const handleCopyPath = () => {
+		if (!extPath) return;
 		navigator.clipboard.writeText(extPath);
 		setCopiedPath(true);
 		setTimeout(() => setCopiedPath(false), 2000);
@@ -61,33 +72,40 @@ export const ExtensionModal: React.FC<ExtensionModalProps> = ({ isOpen, onClose 
 	if (!isOpen) return null;
 
 	return (
-		<div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-md animate-fade-in">
-			<div className="relative w-full max-w-lg bg-[#131315] border border-slate-800 rounded-xl shadow-2xl overflow-hidden text-slate-200">
-				{/* Modal Header */}
-				<div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between bg-[#18181b]">
+		<div
+			role="dialog"
+			aria-modal="true"
+			aria-labelledby="extension-modal-title"
+			onClick={(e) => {
+				if (e.target === e.currentTarget) onClose();
+			}}
+			className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 animate-fade-in"
+		>
+			<div className="relative w-full max-w-lg bg-[var(--surface)] border border-zinc-800 rounded-xl shadow-2xl overflow-hidden text-zinc-200">
+				<div className="px-6 py-4 border-b border-zinc-800 flex items-center justify-between bg-[#18181b]">
 					<div className="flex items-center gap-2.5">
 						<div className="w-8 h-8 rounded-lg bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center">
 							<Puzzle className="w-4 h-4 text-emerald-400" />
 						</div>
 						<div>
-							<h2 className="text-base font-bold text-white tracking-wide">
+							<h2 id="extension-modal-title" className="text-base font-bold text-white tracking-wide">
 								Browser Extension Setup
 							</h2>
-							<p className="text-xs text-slate-400">Chrome • Edge • Brave • Firefox</p>
+							<p className="text-xs text-zinc-400">Chrome • Edge • Brave • Firefox</p>
 						</div>
 					</div>
 					<button
+						type="button"
 						onClick={onClose}
-						className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+						aria-label="Close extension setup"
+						className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 transition-colors"
 					>
-						<X className="w-5 h-5" />
+						<X className="w-4 h-4" />
 					</button>
 				</div>
 
-				{/* Body Content */}
 				<div className="p-6 space-y-5 text-sm max-h-[75vh] overflow-y-auto">
-					{/* Status Card */}
-					<div className="p-3.5 rounded-lg bg-[#09090b] border border-slate-800/80 flex items-center justify-between">
+					<div className="p-3.5 rounded-lg bg-[var(--background)] border border-zinc-800 flex items-center justify-between">
 						<div className="flex items-center gap-2.5">
 							<span
 								className={`w-2.5 h-2.5 rounded-full ${
@@ -98,10 +116,8 @@ export const ExtensionModal: React.FC<ExtensionModalProps> = ({ isOpen, onClose 
 								<div className="text-xs font-semibold text-white">
 									{status?.connected ? "Connected (port 48920)" : "Connecting..."}
 								</div>
-								<div className="text-[11px] text-slate-400">
-									{status?.unlocked
-										? "Vault unlocked"
-										: "Unlock vault to enable autofill"}
+								<div className="text-[11px] text-zinc-400">
+									{status?.unlocked ? "Vault unlocked" : "Unlock vault to enable autofill"}
 								</div>
 							</div>
 						</div>
@@ -112,35 +128,42 @@ export const ExtensionModal: React.FC<ExtensionModalProps> = ({ isOpen, onClose 
 						)}
 					</div>
 
-					{/* 1-Click Action Buttons */}
+					{extPath && (
+						<div className="px-3 py-2 rounded-lg bg-[var(--background)] border border-zinc-800 text-[11px] font-mono text-zinc-400 truncate" title={extPath}>
+							{extPath}
+						</div>
+					)}
+
 					<div className="grid grid-cols-2 gap-3">
 						<button
+							type="button"
 							onClick={handleOpenFolder}
 							disabled={isOpeningFolder}
-							className="flex items-center justify-center gap-2 py-2.5 px-4 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold rounded-lg transition-all shadow-lg shadow-emerald-500/10 text-xs"
+							className="flex items-center justify-center gap-2 py-2.5 px-4 bg-emerald-500 hover:bg-emerald-400 text-[#003824] font-bold rounded-lg transition-colors text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
 						>
 							<FolderOpen className="w-4 h-4" />
 							<span>{isOpeningFolder ? "Opening..." : "Open Folder"}</span>
 						</button>
 
 						<button
+							type="button"
 							onClick={handleCopyPath}
-							className="flex items-center justify-center gap-2 py-2.5 px-4 bg-[#18181b] hover:bg-[#222126] text-white font-medium border border-slate-700/80 rounded-lg transition-all text-xs"
+							disabled={!extPath}
+							className="flex items-center justify-center gap-2 py-2.5 px-4 bg-[#18181b] hover:bg-[#222126] disabled:opacity-50 text-white font-medium border border-zinc-700 rounded-lg transition-colors text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
 						>
 							{copiedPath ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
 							<span>{copiedPath ? "Copied" : "Copy Path"}</span>
 						</button>
 					</div>
 
-					{/* Quick Installation Instructions */}
-					<div className="space-y-3 pt-1 border-t border-slate-800/60">
-						<h3 className="text-xs font-semibold text-slate-300 uppercase tracking-wider font-mono">
+					<div className="space-y-3 pt-1 border-t border-zinc-800">
+						<h3 className="text-xs font-semibold text-zinc-300 uppercase tracking-wider font-mono">
 							Setup Steps
 						</h3>
 
-						<ol className="space-y-2.5 text-xs text-slate-300">
-							<li className="flex items-start gap-2.5 bg-[#18181b]/50 p-2.5 rounded-lg border border-slate-800/40">
-								<span className="w-5 h-5 rounded-full bg-slate-800 text-emerald-400 font-bold font-mono text-[11px] flex items-center justify-center shrink-0">
+						<ol className="space-y-2.5 text-xs text-zinc-300">
+							<li className="flex items-start gap-2.5 bg-[#18181b] p-2.5 rounded-lg border border-zinc-800/80">
+								<span className="w-5 h-5 rounded-full bg-zinc-800 text-emerald-400 font-bold font-mono text-[11px] flex items-center justify-center shrink-0">
 									1
 								</span>
 								<div>
@@ -148,17 +171,17 @@ export const ExtensionModal: React.FC<ExtensionModalProps> = ({ isOpen, onClose 
 								</div>
 							</li>
 
-							<li className="flex items-start gap-2.5 bg-[#18181b]/50 p-2.5 rounded-lg border border-slate-800/40">
-								<span className="w-5 h-5 rounded-full bg-slate-800 text-emerald-400 font-bold font-mono text-[11px] flex items-center justify-center shrink-0">
+							<li className="flex items-start gap-2.5 bg-[#18181b] p-2.5 rounded-lg border border-zinc-800/80">
+								<span className="w-5 h-5 rounded-full bg-zinc-800 text-emerald-400 font-bold font-mono text-[11px] flex items-center justify-center shrink-0">
 									2
 								</span>
 								<div>
-									Open <code className="px-1.5 py-0.5 bg-[#09090b] text-emerald-400 rounded font-mono">chrome://extensions</code> or <code className="px-1.5 py-0.5 bg-[#09090b] text-emerald-400 rounded font-mono">edge://extensions</code> and turn on <strong className="text-white">Developer Mode</strong>.
+									Open <code className="px-1.5 py-0.5 bg-[var(--background)] text-emerald-400 rounded font-mono">chrome://extensions</code> or <code className="px-1.5 py-0.5 bg-[var(--background)] text-emerald-400 rounded font-mono">edge://extensions</code> and turn on <strong className="text-white">Developer Mode</strong>.
 								</div>
 							</li>
 
-							<li className="flex items-start gap-2.5 bg-[#18181b]/50 p-2.5 rounded-lg border border-slate-800/40">
-								<span className="w-5 h-5 rounded-full bg-slate-800 text-emerald-400 font-bold font-mono text-[11px] flex items-center justify-center shrink-0">
+							<li className="flex items-start gap-2.5 bg-[#18181b] p-2.5 rounded-lg border border-zinc-800/80">
+								<span className="w-5 h-5 rounded-full bg-zinc-800 text-emerald-400 font-bold font-mono text-[11px] flex items-center justify-center shrink-0">
 									3
 								</span>
 								<div>
@@ -169,12 +192,12 @@ export const ExtensionModal: React.FC<ExtensionModalProps> = ({ isOpen, onClose 
 					</div>
 				</div>
 
-				{/* Footer */}
-				<div className="px-6 py-3 border-t border-slate-800 bg-[#18181b] flex items-center justify-between text-xs text-slate-400">
+				<div className="px-6 py-3 border-t border-zinc-800 bg-[#18181b] flex items-center justify-between text-xs text-zinc-400">
 					<span>Extension bridge</span>
 					<button
+						type="button"
 						onClick={onClose}
-						className="px-4 py-1.5 bg-slate-800 hover:bg-slate-700 text-white font-medium rounded-md transition-colors"
+						className="px-4 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-white font-medium rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
 					>
 						Close
 					</button>
