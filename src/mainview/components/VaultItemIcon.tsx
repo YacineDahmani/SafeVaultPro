@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React from "react";
 import {
 	KeyRound,
 	CreditCard,
@@ -221,17 +221,33 @@ interface VaultItemIconProps {
 	size?: "sm" | "md" | "lg";
 }
 
+const MONOGRAM_PALETTE = [
+	"bg-emerald-950/70 text-emerald-300 border-emerald-800/60",
+	"bg-sky-950/70 text-sky-300 border-sky-800/60",
+	"bg-amber-950/70 text-amber-300 border-amber-800/60",
+	"bg-rose-950/70 text-rose-300 border-rose-800/60",
+	"bg-teal-950/70 text-teal-300 border-teal-800/60",
+	"bg-indigo-950/70 text-indigo-300 border-indigo-800/60",
+];
+
+function getDeterministicMonogram(label: string): { letter: string; tone: string } {
+	const cleaned = label.replace(/^(https?:\/\/)?(www\.)?/i, "").trim();
+	const letter = (cleaned[0] || "?").toUpperCase();
+	let hash = 0;
+	for (let i = 0; i < cleaned.length; i++) {
+		hash = (hash * 31 + cleaned.charCodeAt(i)) >>> 0;
+	}
+	return { letter, tone: MONOGRAM_PALETTE[hash % MONOGRAM_PALETTE.length] };
+}
+
 export const VaultItemIcon: React.FC<VaultItemIconProps> = ({
 	item,
 	className = "",
 	size = "sm",
 }) => {
-	const [imageFailed, setImageFailed] = useState(false);
-
 	const pxSize = size === "lg" ? 20 : size === "md" ? 17 : 14;
 	const containerClasses = size === "lg" ? "w-6 h-6" : size === "md" ? "w-5 h-5" : "w-4 h-4";
 
-	// Non-password items return semantic contextual icons
 	if (item.type !== "password") {
 		switch (item.type) {
 			case "card":
@@ -253,8 +269,6 @@ export const VaultItemIcon: React.FC<VaultItemIconProps> = ({
 	}
 
 	const domain = extractDomain(item.url, item.title);
-
-	// 1. Instant Open-Source SVG Match from SimpleIcons (Zero Network)
 	const BrandComponent = getOpenSourceBrandIcon(domain, item.title);
 	if (BrandComponent) {
 		return (
@@ -264,20 +278,20 @@ export const VaultItemIcon: React.FC<VaultItemIconProps> = ({
 		);
 	}
 
-	// 2. High-resolution Favicon for every other website & domain
-	if (domain && !imageFailed) {
-		const faviconUrl = `https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=64`;
+	// Local deterministic monogram keeps vault domains strictly offline (zero external favicon calls)
+	const sourceLabel = domain || item.title;
+	if (sourceLabel && sourceLabel.trim()) {
+		const { letter, tone } = getDeterministicMonogram(sourceLabel);
+		const textSize = size === "lg" ? "text-xs" : size === "md" ? "text-[11px]" : "text-[10px]";
 		return (
-			<img
-				src={faviconUrl}
-				alt={item.title}
-				onError={() => setImageFailed(true)}
-				className={`${containerClasses} object-contain rounded-sm shrink-0 ${className}`}
-				loading="lazy"
-			/>
+			<div
+				aria-hidden="true"
+				className={`${containerClasses} ${tone} ${textSize} rounded font-mono font-bold border flex items-center justify-center shrink-0 ${className}`}
+			>
+				{letter}
+			</div>
 		);
 	}
 
-	// 3. Fallback: Crisp default password key
 	return <KeyRound className={`${containerClasses} text-emerald-400 ${className}`} />;
 };

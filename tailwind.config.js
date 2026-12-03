@@ -20,8 +20,8 @@ export default {
 				},
 			},
 			fontFamily: {
-				sans: ["Geist Sans", "Inter", "system-ui", "-apple-system", "sans-serif"],
-				mono: ["JetBrains Mono", "Consolas", "Monaco", "monospace"],
+				sans: ["IBM Plex Sans", "Segoe UI", "system-ui", "-apple-system", "sans-serif"],
+				mono: ["IBM Plex Mono", "JetBrains Mono", "Consolas", "Monaco", "monospace"],
 			},
 		},
 	},
