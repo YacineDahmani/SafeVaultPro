@@ -94,24 +94,38 @@ export async function loadEncryptedVault(
 	}
 }
 
+const TRASH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+export function purgeExpiredTrash(items: VaultItem[], now = Date.now()): { items: VaultItem[]; purged: number } {
+	const kept = items.filter((item) => !item.deletedAt || now - item.deletedAt < TRASH_RETENTION_MS);
+	return { items: kept, purged: items.length - kept.length };
+}
+
 export function filterVaultItems(
 	items: VaultItem[],
 	query: string,
-	typeFilter: "all" | VaultItemType | "favorites" = "all",
+	typeFilter: "all" | VaultItemType | "favorites" | "trash" = "all",
 ): VaultItem[] {
 	const cleanQuery = query.trim().toLowerCase();
 
 	return items.filter((item) => {
-		// Type filtering
-		if (typeFilter === "favorites" && !item.favorite) return false;
-		if (typeFilter !== "all" && typeFilter !== "favorites" && item.type !== typeFilter) return false;
+		const isTrashed = Boolean(item.deletedAt);
+		if (typeFilter === "trash") {
+			if (!isTrashed) return false;
+		} else {
+			if (isTrashed) return false;
+			if (typeFilter === "favorites" && !item.favorite) return false;
+			if (typeFilter !== "all" && typeFilter !== "favorites" && item.type !== typeFilter) return false;
+		}
 
-		// Text query search across title, notes, username, card number, issuer, etc.
 		if (!cleanQuery) return true;
 
 		const titleMatch = item.title.toLowerCase().includes(cleanQuery);
 		const notesMatch = item.notes?.toLowerCase().includes(cleanQuery) ?? false;
 		const tagMatch = item.tags.some((t) => t.toLowerCase().includes(cleanQuery));
+		const customFieldMatch = item.customFields?.some(
+			(f) => f.label.toLowerCase().includes(cleanQuery) || (!f.hidden && f.value.toLowerCase().includes(cleanQuery))
+		) ?? false;
 
 		let specificMatch = false;
 		if (item.type === "password") {
@@ -120,7 +134,7 @@ export function filterVaultItems(
 			specificMatch = (item.cardholderName?.toLowerCase().includes(cleanQuery) ?? false) || (item.number?.toLowerCase().includes(cleanQuery) ?? false) || (item.subtype?.toLowerCase().includes(cleanQuery) ?? false);
 		} else if (item.type === "totp") {
 			specificMatch = (item.issuer?.toLowerCase().includes(cleanQuery) ?? false) || (item.accountName?.toLowerCase().includes(cleanQuery) ?? false);
-		} else if (item.type === "note") {
+		} else if (item.type === "note" || item.type === "env") {
 			specificMatch = item.content?.toLowerCase().includes(cleanQuery) ?? false;
 		} else if (item.type === "personal_info") {
 			specificMatch =
@@ -130,6 +144,6 @@ export function filterVaultItems(
 				(item.email?.toLowerCase().includes(cleanQuery) ?? false);
 		}
 
-		return titleMatch || notesMatch || tagMatch || specificMatch;
+		return titleMatch || notesMatch || tagMatch || customFieldMatch || specificMatch;
 	});
 }

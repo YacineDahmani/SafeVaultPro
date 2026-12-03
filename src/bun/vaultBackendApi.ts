@@ -5,9 +5,11 @@ import {
 	generateSaltHex,
 } from "./crypto/vaultCrypto";
 import {
+	clearVaultBackup,
 	filterVaultItems,
 	getVaultMetadata,
 	loadEncryptedVault,
+	purgeExpiredTrash,
 	saveEncryptedVault,
 	saveVaultMetadata,
 } from "./db/vaultStorage";
@@ -144,7 +146,11 @@ export class VaultBackendAPI {
 
 		const key = await deriveMasterKey(masterPassword, metadata.saltHex, metadata.params);
 		try {
-			const items = await loadEncryptedVault(key);
+			const loaded = await loadEncryptedVault(key);
+			const { items, purged } = purgeExpiredTrash(loaded);
+			if (purged > 0) {
+				await saveEncryptedVault(items, key);
+			}
 			this.setLockoutState({ attempts: 0, lockedUntil: 0 });
 			this.activeMasterKey = key;
 			this.cachedItems = items;
@@ -176,7 +182,7 @@ export class VaultBackendAPI {
 		return newSeedItems;
 	}
 
-	public getItems(query = "", filterType: "all" | VaultItemType | "favorites" = "all"): VaultItem[] {
+	public getItems(query = "", filterType: "all" | VaultItemType | "favorites" | "trash" = "all"): VaultItem[] {
 		if (!this.isUnlocked) throw new Error("Vault is locked.");
 		return filterVaultItems(this.cachedItems, query, filterType);
 	}
@@ -185,12 +191,28 @@ export class VaultBackendAPI {
 		if (!this.isUnlocked || !this.activeMasterKey) throw new Error("Vault is locked.");
 
 		const existingIndex = this.cachedItems.findIndex((i) => i.id === item.id);
-		const updatedItem = {
+		const now = Date.now();
+		let updatedItem: VaultItem = {
 			...item,
-			updatedAt: Date.now(),
+			updatedAt: now,
 		};
 
 		if (existingIndex >= 0) {
+			const prev = this.cachedItems[existingIndex];
+			if (
+				prev.type === "password" &&
+				updatedItem.type === "password" &&
+				prev.password &&
+				prev.password !== updatedItem.password
+			) {
+				const priorHistory = Array.isArray(prev.passwordHistory) ? prev.passwordHistory : [];
+				updatedItem = {
+					...updatedItem,
+					passwordHistory: [{ password: prev.password, changedAt: now }, ...priorHistory].slice(0, 20),
+				};
+			} else if (prev.type === "password" && updatedItem.type === "password" && !updatedItem.passwordHistory && prev.passwordHistory) {
+				updatedItem = { ...updatedItem, passwordHistory: prev.passwordHistory };
+			}
 			this.cachedItems[existingIndex] = updatedItem;
 		} else {
 			this.cachedItems.unshift(updatedItem);
@@ -200,12 +222,143 @@ export class VaultBackendAPI {
 		return updatedItem;
 	}
 
+	public async softDeleteItem(id: string): Promise<VaultItem | null> {
+		if (!this.isUnlocked || !this.activeMasterKey) throw new Error("Vault is locked.");
+		const idx = this.cachedItems.findIndex((i) => i.id === id);
+		if (idx < 0) return null;
+		const updated = { ...this.cachedItems[idx], deletedAt: Date.now(), updatedAt: Date.now() };
+		this.cachedItems[idx] = updated;
+		await saveEncryptedVault(this.cachedItems, this.activeMasterKey);
+		return updated;
+	}
+
+	public async restoreItem(id: string): Promise<VaultItem | null> {
+		if (!this.isUnlocked || !this.activeMasterKey) throw new Error("Vault is locked.");
+		const idx = this.cachedItems.findIndex((i) => i.id === id);
+		if (idx < 0) return null;
+		const { deletedAt: _removed, ...rest } = this.cachedItems[idx];
+		const restored = { ...rest, updatedAt: Date.now() } as VaultItem;
+		this.cachedItems[idx] = restored;
+		await saveEncryptedVault(this.cachedItems, this.activeMasterKey);
+		return restored;
+	}
+
 	public async deleteItem(id: string): Promise<boolean> {
 		if (!this.isUnlocked || !this.activeMasterKey) throw new Error("Vault is locked.");
 
 		this.cachedItems = this.cachedItems.filter((i) => i.id !== id);
 		await saveEncryptedVault(this.cachedItems, this.activeMasterKey);
 		return true;
+	}
+
+	public async emptyTrash(): Promise<number> {
+		if (!this.isUnlocked || !this.activeMasterKey) throw new Error("Vault is locked.");
+		const before = this.cachedItems.length;
+		this.cachedItems = this.cachedItems.filter((i) => !i.deletedAt);
+		await saveEncryptedVault(this.cachedItems, this.activeMasterKey);
+		return before - this.cachedItems.length;
+	}
+
+	public async bulkSoftDelete(ids: string[]): Promise<number> {
+		if (!this.isUnlocked || !this.activeMasterKey) throw new Error("Vault is locked.");
+		const idSet = new Set(ids);
+		const now = Date.now();
+		let count = 0;
+		this.cachedItems = this.cachedItems.map((item) => {
+			if (idSet.has(item.id) && !item.deletedAt) {
+				count++;
+				return { ...item, deletedAt: now, updatedAt: now };
+			}
+			return item;
+		});
+		await saveEncryptedVault(this.cachedItems, this.activeMasterKey);
+		return count;
+	}
+
+	public async bulkUpdateFavorite(ids: string[], favorite: boolean): Promise<number> {
+		if (!this.isUnlocked || !this.activeMasterKey) throw new Error("Vault is locked.");
+		const idSet = new Set(ids);
+		const now = Date.now();
+		let count = 0;
+		this.cachedItems = this.cachedItems.map((item) => {
+			if (idSet.has(item.id)) {
+				count++;
+				return { ...item, favorite, updatedAt: now };
+			}
+			return item;
+		});
+		await saveEncryptedVault(this.cachedItems, this.activeMasterKey);
+		return count;
+	}
+
+	public async bulkAddTag(ids: string[], tag: string): Promise<number> {
+		if (!this.isUnlocked || !this.activeMasterKey) throw new Error("Vault is locked.");
+		const cleanTag = tag.trim();
+		if (!cleanTag) return 0;
+		const idSet = new Set(ids);
+		const now = Date.now();
+		let count = 0;
+		this.cachedItems = this.cachedItems.map((item) => {
+			if (idSet.has(item.id)) {
+				const hasTag = item.tags.some((t) => t.toLowerCase() === cleanTag.toLowerCase());
+				if (!hasTag) {
+					count++;
+					return { ...item, tags: [...item.tags, cleanTag], updatedAt: now };
+				}
+			}
+			return item;
+		});
+		await saveEncryptedVault(this.cachedItems, this.activeMasterKey);
+		return count;
+	}
+
+	public async mergeItems(incoming: VaultItem[]): Promise<{ added: number; updated: number }> {
+		if (!this.isUnlocked || !this.activeMasterKey) throw new Error("Vault is locked.");
+		let added = 0;
+		let updated = 0;
+		const byId = new Map(this.cachedItems.map((item) => [item.id, item]));
+
+		for (const inc of incoming) {
+			const existing = byId.get(inc.id);
+			if (!existing) {
+				byId.set(inc.id, inc);
+				added++;
+			} else if ((inc.updatedAt || 0) > (existing.updatedAt || 0)) {
+				byId.set(inc.id, inc);
+				updated++;
+			}
+		}
+
+		this.cachedItems = Array.from(byId.values());
+		await saveEncryptedVault(this.cachedItems, this.activeMasterKey);
+		return { added, updated };
+	}
+
+	public async reencryptWithCurrentKdf(masterPassword: string): Promise<void> {
+		if (!this.isUnlocked || !this.activeMasterKey) throw new Error("Vault is locked.");
+		const verified = await this.unlockVault(masterPassword);
+		if (!verified) throw new Error("Incorrect master password.");
+
+		const settings = getVaultSettings();
+		const saltHex = generateSaltHex();
+		const metadata: VaultMetadata = {
+			vaultId: getVaultMetadata()?.vaultId || `vault-${Date.now()}`,
+			version: 1,
+			saltHex,
+			params: {
+				algorithm: "AES-256-GCM",
+				kdf: "Argon2id",
+				iterations: settings.argon2Iterations,
+				memorySize: settings.argon2Memory,
+				parallelism: settings.argon2Parallelism,
+			},
+		};
+
+		const newKey = await deriveMasterKey(masterPassword, saltHex, metadata.params);
+		saveVaultMetadata(metadata);
+		await saveEncryptedVault(this.cachedItems, newKey);
+		clearVaultBackup();
+		this.activeMasterKey = newKey;
 	}
 
 	// Utility proxy methods

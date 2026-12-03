@@ -2,12 +2,32 @@ export type VaultItemType = "password" | "card" | "totp" | "note" | "personal_in
 
 export type CardSubtype = "passport" | "id_card" | "drivers_license" | "credit_card" | "custom";
 
+export interface CustomField {
+	id: string;
+	label: string;
+	value: string;
+	hidden?: boolean;
+}
+
+export interface PasswordHistoryEntry {
+	password: string;
+	changedAt: number;
+}
+
+export interface RecoveryCodeEntry {
+	code: string;
+	used: boolean;
+}
+
 export interface BaseVaultItem {
 	id: string;
 	type: VaultItemType;
 	title: string;
 	favorite: boolean;
 	tags: string[];
+	customFields?: CustomField[];
+	recoveryCodes?: RecoveryCodeEntry[];
+	deletedAt?: number;
 	createdAt: number;
 	updatedAt: number;
 }
@@ -17,6 +37,9 @@ export interface PasswordVaultItem extends BaseVaultItem {
 	username: string;
 	password: string;
 	url?: string;
+	totpSecret?: string;
+	totpPeriod?: number;
+	passwordHistory?: PasswordHistoryEntry[];
 	notes?: string;
 }
 
