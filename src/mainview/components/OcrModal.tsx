@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { X, QrCode, Upload, Check, Loader2 } from "lucide-react";
 import { vaultBackend } from "../../bun/vaultBackendApi";
 import type { VaultItem } from "../../bun/types";
@@ -18,6 +18,15 @@ export const OcrModal: React.FC<OcrModalProps> = ({ isOpen, onClose, onSaveItem 
 		secret: string;
 	} | null>(null);
 
+	useEffect(() => {
+		if (!isOpen) return;
+		const onKeyDown = (e: KeyboardEvent) => {
+			if (e.key === "Escape") onClose();
+		};
+		window.addEventListener("keydown", onKeyDown);
+		return () => window.removeEventListener("keydown", onKeyDown);
+	}, [isOpen, onClose]);
+
 	if (!isOpen) return null;
 
 	const handleFileSelect = async (file: File) => {
@@ -30,10 +39,10 @@ export const OcrModal: React.FC<OcrModalProps> = ({ isOpen, onClose, onSaveItem 
 			if (res && res.totpConfig && res.totpConfig.secret) {
 				setParsedResult({
 					issuer: res.totpConfig.issuer || "Scanned Service",
-					accountName: res.totpConfig.account || "Account",
+					accountName: res.totpConfig.accountName || "Account",
 					secret: res.totpConfig.secret,
 				});
-				setStatusMsg("QR Code parsed successfully!");
+				setStatusMsg("QR code parsed.");
 			} else {
 				setStatusMsg("No valid 2FA QR code (otpauth://) found in image.");
 			}
@@ -64,29 +73,43 @@ export const OcrModal: React.FC<OcrModalProps> = ({ isOpen, onClose, onSaveItem 
 	};
 
 	return (
-		<div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in select-none">
-			<div className="bg-[#131315] border border-slate-800 rounded-2xl w-full max-w-md shadow-2xl p-6 text-slate-200 space-y-4">
-				<div className="flex items-center justify-between pb-3 border-b border-slate-800">
+		<div
+			role="dialog"
+			aria-modal="true"
+			aria-labelledby="ocr-modal-title"
+			onClick={(e) => {
+				if (e.target === e.currentTarget) onClose();
+			}}
+			className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4 animate-fade-in select-none"
+		>
+			<div className="bg-[var(--surface)] border border-zinc-800 rounded-xl w-full max-w-md shadow-2xl p-6 text-zinc-200 space-y-4">
+				<div className="flex items-center justify-between pb-3 border-b border-zinc-800">
 					<div className="flex items-center gap-2">
-						<QrCode className="w-5 h-5 text-blue-400" />
-						<h2 className="text-base font-bold text-white tracking-wide">Scan 2FA QR Code</h2>
+						<QrCode className="w-5 h-5 text-sky-400" />
+						<h2 id="ocr-modal-title" className="text-base font-bold text-white tracking-wide">
+							Scan 2FA QR Code
+						</h2>
 					</div>
-					<button onClick={onClose} className="p-1 text-slate-400 hover:text-white rounded">
-						<X className="w-5 h-5" />
+					<button
+						type="button"
+						onClick={onClose}
+						aria-label="Close QR scanner"
+						className="p-1.5 text-zinc-400 hover:text-white rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
+					>
+						<X className="w-4 h-4" />
 					</button>
 				</div>
 
-				{/* Upload box */}
-				<label className="border-2 border-dashed border-slate-800 hover:border-blue-500/60 rounded-xl p-8 flex flex-col items-center justify-center text-center cursor-pointer bg-[#09090b] transition-all">
+				<label className="border-2 border-dashed border-zinc-800 hover:border-sky-500/60 rounded-lg p-8 flex flex-col items-center justify-center text-center cursor-pointer bg-[var(--background)] transition-colors">
 					{isProcessing ? (
-						<Loader2 className="w-8 h-8 text-blue-400 mb-2 animate-spin" />
+						<Loader2 className="w-8 h-8 text-sky-400 mb-2 animate-spin" />
 					) : (
-						<Upload className="w-8 h-8 text-blue-400 mb-2" />
+						<Upload className="w-8 h-8 text-sky-400 mb-2" />
 					)}
-					<span className="text-xs font-semibold text-slate-300">
+					<span className="text-xs font-semibold text-zinc-300">
 						{isProcessing ? "Scanning QR image..." : "Select QR code image"}
 					</span>
-					<span className="text-[10px] text-slate-500 font-mono mt-1">PNG, JPG, WEBP</span>
+					<span className="text-[10px] text-zinc-500 font-mono mt-1">PNG, JPG, WEBP</span>
 					<input
 						type="file"
 						accept="image/*"
@@ -101,23 +124,25 @@ export const OcrModal: React.FC<OcrModalProps> = ({ isOpen, onClose, onSaveItem 
 				</label>
 
 				{statusMsg && (
-					<p className="text-xs text-center font-mono text-slate-400">{statusMsg}</p>
+					<p role="status" className="text-xs text-center font-mono text-zinc-400">
+						{statusMsg}
+					</p>
 				)}
 
-				{/* Parsed Result Display */}
 				{parsedResult && (
-					<div className="p-4 bg-[#09090b] border border-slate-800 rounded-xl space-y-2 font-mono text-xs">
+					<div className="p-4 bg-[var(--background)] border border-zinc-800 rounded-lg space-y-2 font-mono text-xs">
 						<div className="text-emerald-400 font-bold flex items-center gap-1.5">
 							<Check className="w-4 h-4" />
 							<span>Secret Found</span>
 						</div>
-						<div><span className="text-slate-500">Issuer:</span> {parsedResult.issuer}</div>
-						<div><span className="text-slate-500">Account:</span> {parsedResult.accountName}</div>
-						<div><span className="text-slate-500">Secret:</span> {parsedResult.secret}</div>
+						<div><span className="text-zinc-500">Issuer:</span> {parsedResult.issuer}</div>
+						<div><span className="text-zinc-500">Account:</span> {parsedResult.accountName}</div>
+						<div className="truncate"><span className="text-zinc-500">Secret:</span> {parsedResult.secret}</div>
 
 						<button
+							type="button"
 							onClick={handleSaveImported}
-							className="w-full mt-3 py-2 bg-emerald-500 hover:bg-emerald-400 text-[#003824] font-bold rounded-lg transition-all"
+							className="w-full mt-3 py-2 bg-emerald-500 hover:bg-emerald-400 text-[#003824] font-bold rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
 						>
 							Save 2FA Code
 						</button>

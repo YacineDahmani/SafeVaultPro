@@ -14,6 +14,7 @@ document.addEventListener('DOMContentLoaded', () => {
 	const lengthSlider = document.getElementById('lengthSlider');
 	const lenValue = document.getElementById('lenValue');
 	const chkUpper = document.getElementById('chkUpper');
+	const chkLower = document.getElementById('chkLower');
 	const chkNumbers = document.getElementById('chkNumbers');
 	const chkSymbols = document.getElementById('chkSymbols');
 	const generateBtn = document.getElementById('generateBtn');
@@ -251,6 +252,7 @@ document.addEventListener('DOMContentLoaded', () => {
 	});
 
 	chkUpper.addEventListener('change', runGenerator);
+	chkLower.addEventListener('change', runGenerator);
 	chkNumbers.addEventListener('change', runGenerator);
 	chkSymbols.addEventListener('change', runGenerator);
 	generateBtn.addEventListener('click', runGenerator);
@@ -262,6 +264,7 @@ document.addEventListener('DOMContentLoaded', () => {
 				action: "GENERATE_PASSWORD",
 				length,
 				uppercase: chkUpper.checked,
+				lowercase: chkLower.checked,
 				numbers: chkNumbers.checked,
 				symbols: chkSymbols.checked,
 			},
@@ -270,7 +273,7 @@ document.addEventListener('DOMContentLoaded', () => {
 					genPasswordText.textContent = res.password;
 					const entropy = res.entropy || 60;
 					const pct = Math.min(100, Math.round((entropy / 120) * 100));
-					entropyBar.style.width = `${pct}%`;
+					entropyBar.style.transform = `scaleX(${pct / 100})`;
 					if (pct < 40) entropyBar.style.background = '#ef4444';
 					else if (pct < 70) entropyBar.style.background = '#f59e0b';
 					else entropyBar.style.background = '#10b981';
