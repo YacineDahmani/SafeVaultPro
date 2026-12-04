@@ -16,6 +16,7 @@ export type NavCategory =
 	| "totp"
 	| "env_files"
 	| "favorites"
+	| "trash"
 	| "settings";
 
 export function useVault() {
@@ -23,10 +24,16 @@ export function useVault() {
 	const [isUnlocked, setIsUnlocked] = useState<boolean>(false);
 	const [items, setItems] = useState<VaultItem[]>([]);
 	const [allItems, setAllItems] = useState<VaultItem[]>([]);
+	const [trashedItems, setTrashedItems] = useState<VaultItem[]>([]);
 	const [activeCategory, setActiveCategory] = useState<NavCategory>("all");
 	const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
 	const [searchQuery, setSearchQuery] = useState<string>("");
 	const [toast, setToast] = useState<{ message: string; type?: ToastType; action?: { label: string; onClick: () => void } } | null>(null);
+	const [clipboardCountdown, setClipboardCountdown] = useState<number>(0);
+
+	const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const toastDurationRef = useRef<number>(3500);
+	const clipboardIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
 	// Settings state & persistence
 	const [settings, setSettings] = useState<VaultSettings>(() => getVaultSettings());
@@ -86,13 +93,47 @@ export function useVault() {
 
 	const [isOcrModalOpen, setIsOcrModalOpen] = useState(false);
 
-	// Toast helper
-	const showToast = useCallback((message: string, type: ToastType = "success", action?: { label: string; onClick: () => void }) => {
-		setToast({ message, type, action });
-		setTimeout(() => {
-			setToast((current) => (current?.message === message ? null : current));
-		}, action ? 6000 : 3500);
+	const clearToastTimer = useCallback(() => {
+		if (toastTimerRef.current) {
+			clearTimeout(toastTimerRef.current);
+			toastTimerRef.current = null;
+		}
 	}, []);
+
+	const dismissToast = useCallback(() => {
+		clearToastTimer();
+		setToast(null);
+	}, [clearToastTimer]);
+
+	const scheduleToastDismiss = useCallback((durationMs: number) => {
+		clearToastTimer();
+		toastTimerRef.current = setTimeout(() => {
+			setToast(null);
+			toastTimerRef.current = null;
+		}, durationMs);
+	}, [clearToastTimer]);
+
+	const showToast = useCallback((message: string, type: ToastType = "success", action?: { label: string; onClick: () => void }) => {
+		const duration = action ? 6000 : 3500;
+		toastDurationRef.current = duration;
+		setToast({ message, type, action });
+		scheduleToastDismiss(duration);
+	}, [scheduleToastDismiss]);
+
+	const pauseToast = useCallback(() => {
+		clearToastTimer();
+	}, [clearToastTimer]);
+
+	const resumeToast = useCallback(() => {
+		scheduleToastDismiss(Math.min(toastDurationRef.current, 2500));
+	}, [scheduleToastDismiss]);
+
+	useEffect(() => {
+		return () => {
+			clearToastTimer();
+			if (clipboardIntervalRef.current) clearInterval(clipboardIntervalRef.current);
+		};
+	}, [clearToastTimer]);
 
 	// Initial check on mount
 	useEffect(() => {
@@ -166,46 +207,48 @@ export function useVault() {
 		} catch {}
 	}, [ingestPendingItems]);
 
-	// Refresh items list from backend
 	const refreshItems = useCallback(() => {
 		if (!vaultBackend.getUnlockStatus()) {
 			setItems([]);
 			setAllItems([]);
+			setTrashedItems([]);
 			syncExtension(false, []);
 			return;
 		}
 
 		try {
-			// Fetch all items without category filter for global counts
 			const fetchedAll = vaultBackend.getItems("", "all");
+			const fetchedTrash = vaultBackend.getItems("", "trash");
 			setAllItems(fetchedAll);
+			setTrashedItems(fetchedTrash);
 			syncExtension(true, fetchedAll);
 
-			// Fetch filtered items matching searchQuery & activeCategory
-			let fetched = vaultBackend.getItems(searchQuery, "all");
-
-			// Category filter logic
-			if (activeCategory === "favorites") {
-				fetched = fetched.filter((i) => i.favorite);
-			} else if (activeCategory === "passwords") {
-				fetched = fetched.filter((i) => i.type === "password");
-			} else if (activeCategory === "notes") {
-				fetched = fetched.filter((i) => i.type === "note");
-			} else if (activeCategory === "personal_info") {
-				fetched = fetched.filter((i) => i.type === "personal_info");
-			} else if (activeCategory === "credit_cards") {
-				fetched = fetched.filter((i) => i.type === "card" && i.subtype === "credit_card");
-			} else if (activeCategory === "ids") {
-				fetched = fetched.filter((i) => i.type === "card" && i.subtype !== "credit_card");
-			} else if (activeCategory === "totp") {
-				fetched = fetched.filter((i) => i.type === "totp");
-			} else if (activeCategory === "env_files") {
-				fetched = fetched.filter((i) => i.type === "env");
+			let fetched: VaultItem[];
+			if (activeCategory === "trash") {
+				fetched = vaultBackend.getItems(searchQuery, "trash");
+			} else {
+				fetched = vaultBackend.getItems(searchQuery, "all");
+				if (activeCategory === "favorites") {
+					fetched = fetched.filter((i) => i.favorite);
+				} else if (activeCategory === "passwords") {
+					fetched = fetched.filter((i) => i.type === "password");
+				} else if (activeCategory === "notes") {
+					fetched = fetched.filter((i) => i.type === "note");
+				} else if (activeCategory === "personal_info") {
+					fetched = fetched.filter((i) => i.type === "personal_info");
+				} else if (activeCategory === "credit_cards") {
+					fetched = fetched.filter((i) => i.type === "card" && i.subtype === "credit_card");
+				} else if (activeCategory === "ids") {
+					fetched = fetched.filter((i) => i.type === "card" && i.subtype !== "credit_card");
+				} else if (activeCategory === "totp") {
+					fetched = fetched.filter((i) => i.type === "totp");
+				} else if (activeCategory === "env_files") {
+					fetched = fetched.filter((i) => i.type === "env");
+				}
 			}
 
 			setItems(fetched);
 
-			// Auto-select first item if current selection is invalid or none selected
 			if (fetched.length > 0) {
 				if (!selectedItemId || !fetched.some((i) => i.id === selectedItemId)) {
 					setSelectedItemId(fetched[0].id);
@@ -445,15 +488,15 @@ export function useVault() {
 		try {
 			const itemToDelete = items.find((i) => i.id === id) || allItems.find((i) => i.id === id);
 			if (!itemToDelete) return;
-			await vaultBackend.deleteItem(id);
+			await vaultBackend.softDeleteItem(id);
 			if (selectedItemId === id) {
 				setSelectedItemId(null);
 			}
 			refreshItems();
-			showToast(`Deleted "${itemToDelete.title || "Item"}"`, "delete", {
+			showToast(`Moved "${itemToDelete.title || "Item"}" to Trash`, "delete", {
 				label: "Undo",
 				onClick: async () => {
-					await vaultBackend.saveItem(itemToDelete);
+					await vaultBackend.restoreItem(itemToDelete.id);
 					refreshItems();
 					setSelectedItemId(itemToDelete.id);
 					showToast(`Restored "${itemToDelete.title}"`, "success");
@@ -464,26 +507,135 @@ export function useVault() {
 		}
 	};
 
+	const restoreItem = async (id: string) => {
+		try {
+			const restored = await vaultBackend.restoreItem(id);
+			if (!restored) return;
+			refreshItems();
+			showToast(`Restored "${restored.title}"`, "success");
+		} catch (err: any) {
+			showToast(`Error: ${err.message}`, "warning");
+		}
+	};
+
+	const permanentlyDeleteItem = async (id: string) => {
+		try {
+			const target = trashedItems.find((i) => i.id === id);
+			await vaultBackend.deleteItem(id);
+			if (selectedItemId === id) setSelectedItemId(null);
+			refreshItems();
+			showToast(`Permanently deleted "${target?.title || "Item"}"`, "delete");
+		} catch (err: any) {
+			showToast(`Error: ${err.message}`, "warning");
+		}
+	};
+
+	const emptyTrash = async () => {
+		try {
+			const count = await vaultBackend.emptyTrash();
+			setSelectedItemId(null);
+			refreshItems();
+			showToast(`Emptied ${count} ${count === 1 ? "item" : "items"} from Trash`, "delete");
+		} catch (err: any) {
+			showToast(`Error: ${err.message}`, "warning");
+		}
+	};
+
+	const bulkDeleteItems = async (ids: string[]) => {
+		try {
+			const count = await vaultBackend.bulkSoftDelete(ids);
+			if (selectedItemId && ids.includes(selectedItemId)) setSelectedItemId(null);
+			refreshItems();
+			showToast(`Moved ${count} ${count === 1 ? "item" : "items"} to Trash`, "delete", {
+				label: "Undo",
+				onClick: async () => {
+					for (const id of ids) {
+						await vaultBackend.restoreItem(id);
+					}
+					refreshItems();
+					showToast(`Restored ${count} ${count === 1 ? "item" : "items"}`, "success");
+				},
+			});
+		} catch (err: any) {
+			showToast(`Error: ${err.message}`, "warning");
+		}
+	};
+
+	const bulkToggleFavorite = async (ids: string[], favorite: boolean) => {
+		try {
+			const count = await vaultBackend.bulkUpdateFavorite(ids, favorite);
+			refreshItems();
+			showToast(
+				favorite ? `Favorited ${count} items` : `Removed ${count} items from favorites`,
+				favorite ? "favorite" : "unfavorite"
+			);
+		} catch (err: any) {
+			showToast(`Error: ${err.message}`, "warning");
+		}
+	};
+
+	const bulkAddTag = async (ids: string[], tag: string) => {
+		try {
+			const count = await vaultBackend.bulkAddTag(ids, tag);
+			refreshItems();
+			showToast(`Tagged ${count} ${count === 1 ? "item" : "items"} with #${tag.trim()}`, "success");
+		} catch (err: any) {
+			showToast(`Error: ${err.message}`, "warning");
+		}
+	};
+
+	const mergeImportedItems = async (incoming: VaultItem[]) => {
+		const res = await vaultBackend.mergeItems(incoming);
+		refreshItems();
+		return res;
+	};
+
 	const toggleFavorite = async (id: string) => {
-		const target = items.find((i) => i.id === id);
+		const target = items.find((i) => i.id === id) || allItems.find((i) => i.id === id);
 		if (!target) return;
 
 		const nextFav = !target.favorite;
 		const updated = { ...target, favorite: nextFav };
 
-		const msg = nextFav
-			? `Added to favorites`
-			: `Removed from favorites`;
+		const msg = nextFav ? `Added to favorites` : `Removed from favorites`;
 		const tType: ToastType = nextFav ? "favorite" : "unfavorite";
 
 		await saveItem(updated, msg, tType);
 	};
 
+	const clearClipboardNow = useCallback(async () => {
+		if (clipboardIntervalRef.current) {
+			clearInterval(clipboardIntervalRef.current);
+			clipboardIntervalRef.current = null;
+		}
+		setClipboardCountdown(0);
+		if (typeof navigator !== "undefined" && navigator.clipboard) {
+			try {
+				await navigator.clipboard.writeText("");
+			} catch {}
+		}
+		showToast("Clipboard cleared", "info");
+	}, [showToast]);
+
 	const copySecret = async (text: string, label = "Secret") => {
 		if (!text) return;
 		const timeout = settings.clipboardTimeout || 30;
 		await vaultBackend.copySecret(text, timeout);
-		showToast(`Copied ${label}`, "copy");
+		setClipboardCountdown(timeout);
+		if (clipboardIntervalRef.current) clearInterval(clipboardIntervalRef.current);
+		clipboardIntervalRef.current = setInterval(() => {
+			setClipboardCountdown((prev) => {
+				if (prev <= 1) {
+					if (clipboardIntervalRef.current) {
+						clearInterval(clipboardIntervalRef.current);
+						clipboardIntervalRef.current = null;
+					}
+					return 0;
+				}
+				return prev - 1;
+			});
+		}, 1000);
+		showToast(`Copied ${label} (clears in ${timeout}s)`, "copy");
 	};
 
 	// Open create modal contextualized to active category if specific
@@ -552,6 +704,7 @@ export function useVault() {
 		isUnlocked,
 		items,
 		allItems,
+		trashedItems,
 		activeCategory,
 		setActiveCategory,
 		selectedItemId,
@@ -561,6 +714,11 @@ export function useVault() {
 		setSearchQuery,
 		toast,
 		showToast,
+		dismissToast,
+		pauseToast,
+		resumeToast,
+		clipboardCountdown,
+		clearClipboardNow,
 		// Modals state
 		isGeneratorOpen,
 		setIsGeneratorOpen,
@@ -584,6 +742,13 @@ export function useVault() {
 		lock,
 		saveItem,
 		deleteItem,
+		restoreItem,
+		permanentlyDeleteItem,
+		emptyTrash,
+		bulkDeleteItems,
+		bulkToggleFavorite,
+		bulkAddTag,
+		mergeImportedItems,
 		toggleFavorite,
 		copySecret,
 		openCreateModal,
