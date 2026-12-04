@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import {
 	Eye,
 	EyeOff,
@@ -8,20 +8,20 @@ import {
 	Trash2,
 	Star,
 	ExternalLink,
-	KeyRound,
-	CreditCard,
-	Smartphone,
-	FileText,
-	User,
 	Lock,
 	ArrowLeft,
-	AlertTriangle,
-	X,
-	Code2,
 	Download,
+	History,
+	ChevronDown,
+	ChevronUp,
+	RotateCcw,
+	AlertTriangle,
+	KeyRound,
+	CheckSquare,
+	Square,
 } from "lucide-react";
 import type { VaultItem } from "../../bun/types";
-import { calculatePasswordEntropy } from "../../bun/crypto/vaultCrypto";
+import { detectPasswordPatternIssues, evaluatePasswordStrength } from "../../bun/crypto/vaultCrypto";
 import { vaultBackend } from "../../bun/vaultBackendApi";
 import { useWindowVisibility } from "../hooks/useWindowVisibility";
 import { openExternalUrl } from "../utils/browserOpener";
@@ -31,6 +31,9 @@ interface ItemDetailPaneProps {
 	item: VaultItem | null;
 	onEdit: (item: VaultItem) => void;
 	onDelete: (id: string) => void;
+	onRestore?: (id: string) => void;
+	onPermanentDelete?: (id: string) => void;
+	onUpdateItem?: (item: VaultItem) => Promise<unknown>;
 	onToggleFavorite: (id: string) => void;
 	onCopySecret: (text: string, label?: string) => void;
 	onBack?: () => void;
@@ -40,15 +43,18 @@ export const ItemDetailPane: React.FC<ItemDetailPaneProps> = ({
 	item,
 	onEdit,
 	onDelete,
+	onRestore,
+	onPermanentDelete,
+	onUpdateItem,
 	onToggleFavorite,
 	onCopySecret,
 	onBack,
 }) => {
 	const [revealedFields, setRevealedFields] = useState<Record<string, boolean>>({});
 	const [copiedField, setCopiedField] = useState<string | null>(null);
-	const [showDeleteConfirmModal, setShowDeleteConfirmModal] = useState(false);
+	const [showHistory, setShowHistory] = useState(false);
+	const autoMaskTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-	// TOTP Live status state
 	const [totpStatus, setTotpStatus] = useState({
 		code: "000000",
 		formattedCode: "000 000",
@@ -58,19 +64,61 @@ export const ItemDetailPane: React.FC<ItemDetailPaneProps> = ({
 
 	const { isVisible } = useWindowVisibility();
 
-	// TOTP clock tick (pauses when minimized / hidden)
+	// Reset revealed secrets and collapsible panels whenever the selected item changes
 	useEffect(() => {
-		if (item?.type !== "totp" || !isVisible) return;
+		setRevealedFields({});
+		setShowHistory(false);
+		if (autoMaskTimerRef.current) {
+			clearTimeout(autoMaskTimerRef.current);
+			autoMaskTimerRef.current = null;
+		}
+	}, [item?.id]);
+
+	// Automatically re-mask any revealed secrets after 20s
+	useEffect(() => {
+		const hasAnyRevealed = Object.values(revealedFields).some(Boolean);
+		if (autoMaskTimerRef.current) {
+			clearTimeout(autoMaskTimerRef.current);
+			autoMaskTimerRef.current = null;
+		}
+		if (hasAnyRevealed) {
+			autoMaskTimerRef.current = setTimeout(() => {
+				setRevealedFields({});
+				autoMaskTimerRef.current = null;
+			}, 20000);
+		}
+		return () => {
+			if (autoMaskTimerRef.current) {
+				clearTimeout(autoMaskTimerRef.current);
+			}
+		};
+	}, [revealedFields]);
+
+	const activeTotpSecret =
+		item?.type === "totp"
+			? item.secret
+			: item?.type === "password" && item.totpSecret
+			? item.totpSecret
+			: null;
+	const activeTotpPeriod =
+		item?.type === "totp"
+			? item.period || 30
+			: item?.type === "password"
+			? item.totpPeriod || 30
+			: 30;
+
+	useEffect(() => {
+		if (!activeTotpSecret || !isVisible) return;
 
 		const updateTotp = () => {
-			const status = vaultBackend.getTotp(item.secret, item.period || 30);
+			const status = vaultBackend.getTotp(activeTotpSecret, activeTotpPeriod);
 			setTotpStatus(status);
 		};
 
 		updateTotp();
 		const interval = setInterval(updateTotp, 1000);
 		return () => clearInterval(interval);
-	}, [item, isVisible]);
+	}, [activeTotpSecret, activeTotpPeriod, isVisible]);
 
 	if (!item) {
 		return (
@@ -96,108 +144,141 @@ export const ItemDetailPane: React.FC<ItemDetailPaneProps> = ({
 		setTimeout(() => setCopiedField(null), 2000);
 	};
 
-	// Password entropy calculation
 	const renderEntropyBar = (password: string) => {
-		const bits = calculatePasswordEntropy(password);
-		let level = 1;
-		let color = "bg-red-500";
-		let label = "Weak";
-
-		if (bits >= 75) {
-			level = 4;
-			color = "bg-emerald-500";
-			label = "Very Strong";
-		} else if (bits >= 55) {
-			level = 3;
-			color = "bg-emerald-400";
-			label = "Strong";
-		} else if (bits >= 35) {
-			level = 2;
-			color = "bg-amber-500";
-			label = "Fair";
-		}
+		const strength = evaluatePasswordStrength(password);
+		const patternIssues = detectPasswordPatternIssues(password);
 
 		return (
-			<div className="p-4 bg-[#131315] border border-slate-800/80 rounded-xl space-y-2">
+			<div className="p-4 bg-[var(--surface)] border border-zinc-800 rounded-xl space-y-2.5">
 				<div className="flex justify-between items-center text-xs">
-					<span className="text-slate-400 font-medium">Strength</span>
-					<span className={`font-semibold ${level >= 3 ? "text-emerald-400" : level === 2 ? "text-amber-400" : "text-red-400"}`}>
-						{bits} bits • {label}
+					<span className="text-zinc-400 font-medium">Strength</span>
+					<span className={`font-semibold font-mono tnum ${strength.color}`}>
+						{strength.bits} bits • {strength.label}
 					</span>
 				</div>
-				<div className="grid grid-cols-4 gap-1.5 h-2">
+				<div className="grid grid-cols-4 gap-1.5 h-1.5">
 					{[1, 2, 3, 4].map((seg) => (
 						<div
 							key={seg}
-							className={`h-full rounded-full transition-all duration-300 ${
-								seg <= level ? color : "bg-slate-800"
+							className={`h-full rounded-full transition-colors ${
+								seg <= strength.level ? strength.bg : "bg-zinc-800"
 							}`}
 						/>
 					))}
 				</div>
+				{patternIssues.length > 0 && (
+					<div className="flex flex-wrap gap-1.5 pt-1">
+						{patternIssues.map((issue) => (
+							<span
+								key={issue}
+								className="px-2 py-0.5 rounded bg-amber-950/60 border border-amber-800/60 text-amber-300 text-[10px] font-mono flex items-center gap-1"
+							>
+								<AlertTriangle className="w-3 h-3" />
+								{issue}
+							</span>
+						))}
+					</div>
+				)}
 			</div>
 		);
 	};
 
+	const isTrashed = Boolean(item.deletedAt);
+
 	return (
-		<div className="flex-1 min-w-0 bg-[#09090b] flex flex-col h-full overflow-hidden select-text text-slate-200">
-			{/* Top Header Controls (Fixed) */}
-			<div className="shrink-0 p-4 sm:p-6 border-b border-slate-800/60 flex items-center justify-between bg-[#131315]/80 backdrop-blur-md z-10">
-				<div className="flex items-center gap-3">
+		<div className="flex-1 min-w-0 bg-[var(--background)] flex flex-col h-full overflow-hidden select-text text-zinc-200">
+			<div className="shrink-0 p-4 sm:p-6 border-b border-zinc-800/80 flex items-center justify-between bg-[var(--surface)] z-10">
+				<div className="flex items-center gap-3 min-w-0">
 					{onBack && (
 						<button
+							type="button"
 							onClick={onBack}
-							className="md:hidden p-2 rounded-lg bg-[#1c1b1d] border border-slate-800 text-slate-400 hover:text-white transition-all shrink-0"
+							aria-label="Back to list"
+							className="md:hidden p-2 rounded-lg bg-[var(--elevated)] border border-zinc-800 text-zinc-400 hover:text-white transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
 							title="Back to list"
 						>
 							<ArrowLeft className="w-4 h-4" />
 						</button>
 					)}
-					<div className="w-10 h-10 rounded-xl bg-[#1c1b1d] border border-slate-700/60 flex items-center justify-center shrink-0 shadow-md">
+					<div className="w-10 h-10 rounded-xl bg-[var(--elevated)] border border-zinc-800 flex items-center justify-center shrink-0">
 						<VaultItemIcon item={item} size="md" />
 					</div>
 
 					<div className="min-w-0">
 						<div className="flex items-center gap-2">
-							<h1 className="text-base font-bold text-white tracking-wide truncate">{item.title}</h1>
-							<span className="px-2 py-0.5 bg-[#1c1b1d] text-slate-400 border border-slate-800 rounded text-[10px] font-mono uppercase shrink-0">
+							<h1 className="text-base font-bold text-white tracking-tight truncate">{item.title}</h1>
+							<span className="px-2 py-0.5 bg-[var(--elevated)] text-zinc-400 border border-zinc-800 rounded text-[10px] font-mono uppercase shrink-0">
 								{item.type}
 							</span>
 						</div>
-						<p className="text-xs text-slate-500 font-mono mt-0.5">
-							Created: {new Date(item.createdAt).toLocaleDateString()}
+						<p className="text-xs text-zinc-500 font-mono mt-0.5">
+							{isTrashed && item.deletedAt
+								? `Deleted: ${new Date(item.deletedAt).toLocaleDateString()}`
+								: `Updated: ${new Date(item.updatedAt || item.createdAt).toLocaleDateString()}`}
 						</p>
 					</div>
 				</div>
 
-				<div className="flex items-center gap-2">
-					<button
-						onClick={() => onToggleFavorite(item.id)}
-						className={`p-2 rounded-lg border transition-all ${
-							item.favorite
-								? "bg-amber-950/30 border-amber-500/50 text-amber-400"
-								: "bg-[#1c1b1d] border-slate-800 text-slate-400 hover:text-white"
-						}`}
-						title="Toggle Favorite"
-					>
-						<Star className={`w-4 h-4 ${item.favorite ? "fill-amber-400" : ""}`} />
-					</button>
+				<div className="flex items-center gap-2 shrink-0">
+					{isTrashed ? (
+						<>
+							{onRestore && (
+								<button
+									type="button"
+									onClick={() => onRestore(item.id)}
+									className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-500 hover:bg-emerald-400 text-[#003824] rounded-lg text-xs font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+								>
+									<RotateCcw className="w-3.5 h-3.5" />
+									<span>Restore</span>
+								</button>
+							)}
+							{onPermanentDelete && (
+								<button
+									type="button"
+									onClick={() => onPermanentDelete(item.id)}
+									className="flex items-center gap-1.5 px-3 py-1.5 bg-red-950/60 hover:bg-red-900/70 text-red-300 border border-red-800/70 rounded-lg text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500"
+								>
+									<Trash2 className="w-3.5 h-3.5" />
+									<span>Delete Forever</span>
+								</button>
+							)}
+						</>
+					) : (
+						<>
+							<button
+								type="button"
+								onClick={() => onToggleFavorite(item.id)}
+								aria-label={item.favorite ? "Remove from favorites" : "Add to favorites"}
+								className={`p-2 rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 ${
+									item.favorite
+										? "bg-amber-950/30 border-amber-500/50 text-amber-400"
+										: "bg-[var(--elevated)] border-zinc-800 text-zinc-400 hover:text-white"
+								}`}
+								title="Toggle Favorite"
+							>
+								<Star className={`w-4 h-4 ${item.favorite ? "fill-amber-400" : ""}`} />
+							</button>
 
-					<button
-						onClick={() => onEdit(item)}
-						className="flex items-center gap-1.5 px-3 py-1.5 bg-[#1c1b1d] hover:bg-slate-800 text-slate-200 border border-slate-700 rounded-lg text-xs font-semibold transition-all"
-					>
-						<Edit className="w-3.5 h-3.5" />
-						<span className="hidden sm:inline">Edit</span>
-					</button>
+							<button
+								type="button"
+								onClick={() => onEdit(item)}
+								className="flex items-center gap-1.5 px-3 py-1.5 bg-[var(--elevated)] hover:bg-zinc-800 text-zinc-200 border border-zinc-700 rounded-lg text-xs font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
+							>
+								<Edit className="w-3.5 h-3.5" />
+								<span className="hidden sm:inline">Edit</span>
+							</button>
 
-					<button
-						onClick={() => setShowDeleteConfirmModal(true)}
-						className="p-2 rounded-lg bg-[#1c1b1d] hover:bg-red-950/50 text-slate-400 hover:text-red-400 border border-slate-800 hover:border-red-800 transition-all"
-						title="Delete Secret"
-					>
-						<Trash2 className="w-4 h-4" />
-					</button>
+							<button
+								type="button"
+								onClick={() => onDelete(item.id)}
+								aria-label="Move item to trash"
+								className="p-2 rounded-lg bg-[var(--elevated)] hover:bg-red-950/50 text-zinc-400 hover:text-red-400 border border-zinc-800 hover:border-red-800 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500"
+								title="Move to Trash"
+							>
+								<Trash2 className="w-4 h-4" />
+							</button>
+						</>
+					)}
 				</div>
 			</div>
 
@@ -294,16 +375,97 @@ export const ItemDetailPane: React.FC<ItemDetailPaneProps> = ({
 							</div>
 						)}
 
+						{/* Inline 2FA Authenticator (if attached to login) */}
+						{item.totpSecret && (
+							<div className="p-4 bg-[var(--surface)] border border-zinc-800 rounded-xl flex items-center justify-between gap-4">
+								<div className="space-y-1">
+									<label className="text-[11px] font-medium text-zinc-400 uppercase tracking-wider font-mono block">
+										One-Time Password (2FA)
+									</label>
+									<div className="text-2xl font-mono font-bold tracking-widest text-emerald-400 tnum select-all">
+										{totpStatus.formattedCode}
+									</div>
+								</div>
+								<div className="flex items-center gap-3">
+									<span className={`text-xs font-mono tnum ${totpStatus.remainingSeconds <= 5 ? "text-red-400 font-bold" : "text-zinc-400"}`}>
+										{totpStatus.remainingSeconds}s
+									</span>
+									<button
+										type="button"
+										onClick={() => handleCopy(totpStatus.code, "2FA Code")}
+										aria-label="Copy 2FA code"
+										className="px-3 py-1.5 bg-emerald-500 hover:bg-emerald-400 text-[#003824] font-bold rounded-lg text-xs transition-colors flex items-center gap-1.5"
+									>
+										{copiedField === "2FA Code" ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+										<span>Copy</span>
+									</button>
+								</div>
+							</div>
+						)}
+
 						{/* Security Entropy Audit */}
 						{renderEntropyBar(item.password)}
+
+						{/* Password History */}
+						{item.passwordHistory && item.passwordHistory.length > 0 && (
+							<div className="p-4 bg-[var(--surface)] border border-zinc-800 rounded-xl space-y-2">
+								<button
+									type="button"
+									onClick={() => setShowHistory((v) => !v)}
+									className="w-full flex items-center justify-between text-xs font-mono text-zinc-300 hover:text-white transition-colors"
+								>
+									<span className="flex items-center gap-2 uppercase tracking-wider text-[11px] text-zinc-400">
+										<History className="w-3.5 h-3.5 text-emerald-400" />
+										Password History ({item.passwordHistory.length})
+									</span>
+									{showHistory ? <ChevronUp className="w-4 h-4 text-zinc-500" /> : <ChevronDown className="w-4 h-4 text-zinc-500" />}
+								</button>
+								{showHistory && (
+									<div className="pt-2 space-y-1.5 border-t border-zinc-800/80">
+										{item.passwordHistory.map((entry, idx) => {
+											const histKey = `hist-${idx}`;
+											return (
+												<div key={entry.changedAt + idx} className="flex items-center justify-between gap-2 py-1.5 px-2.5 rounded-lg bg-[var(--background)] border border-zinc-800/80 text-xs font-mono">
+													<div className="min-w-0">
+														<div className="text-zinc-200 truncate">
+															{revealedFields[histKey] ? entry.password : "••••••••••••"}
+														</div>
+														<div className="text-[10px] text-zinc-500">
+															Replaced {new Date(entry.changedAt).toLocaleString()}
+														</div>
+													</div>
+													<div className="flex items-center gap-1 shrink-0">
+														<button
+															type="button"
+															onClick={() => toggleReveal(histKey)}
+															aria-label="Toggle historical password visibility"
+															className="p-1 text-zinc-400 hover:text-white"
+														>
+															{revealedFields[histKey] ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+														</button>
+														<button
+															type="button"
+															onClick={() => handleCopy(entry.password, `Previous Password #${idx + 1}`)}
+															aria-label="Copy historical password"
+															className="p-1 text-zinc-400 hover:text-emerald-400"
+														>
+															<Copy className="w-3.5 h-3.5" />
+														</button>
+													</div>
+												</div>
+											);
+										})}
+									</div>
+								)}
+							</div>
+						)}
 					</div>
 				)}
 
 				{/* 2. CARD / IDENTITY DOCUMENT TYPE */}
 				{item.type === "card" && (
 					<div className="space-y-6">
-						{/* Metallic Visual Card Display */}
-						<div className="w-full h-52 rounded-2xl p-6 bg-gradient-to-br from-slate-900 via-[#1c1b1d] to-[#09090b] border border-slate-700/80 shadow-2xl relative overflow-hidden flex flex-col justify-between text-white glow-blue">
+						<div className="w-full h-52 rounded-2xl p-6 bg-gradient-to-br from-zinc-900 via-[#1c1b1d] to-[#09090b] border border-zinc-700/80 shadow-xl relative overflow-hidden flex flex-col justify-between text-white">
 							<div className="absolute top-0 right-0 w-48 h-48 bg-emerald-500/10 rounded-full blur-2xl pointer-events-none" />
 
 							<div className="flex justify-between items-start relative z-10">
@@ -430,7 +592,7 @@ export const ItemDetailPane: React.FC<ItemDetailPaneProps> = ({
 				{/* 3. 2FA AUTHENTICATOR ("THE KEYMASTER") */}
 				{item.type === "totp" && (
 					<div className="space-y-6">
-						<div className="p-6 bg-[#131315] border border-slate-800/80 rounded-2xl flex flex-col items-center justify-center text-center space-y-4 shadow-xl glow-emerald">
+						<div className="p-6 bg-[var(--surface)] border border-zinc-800 rounded-2xl flex flex-col items-center justify-center text-center space-y-4">
 							<span className="text-xs font-mono text-slate-400 uppercase tracking-widest">
 								{item.issuer} • {item.accountName}
 							</span>
@@ -888,21 +1050,117 @@ export const ItemDetailPane: React.FC<ItemDetailPaneProps> = ({
 					</div>
 				)}
 
-				{/* Notes / Tags Section Footer */}
+				{/* Custom Fields */}
+				{item.customFields && item.customFields.length > 0 && (
+					<div className="space-y-2">
+						<span className="text-[11px] font-mono text-zinc-400 uppercase tracking-wider block">
+							Custom Fields
+						</span>
+						<div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+							{item.customFields.map((field) => {
+								const revealKey = `cf-${field.id}`;
+								const isHidden = Boolean(field.hidden) && !revealedFields[revealKey];
+								return (
+									<div key={field.id} className="p-3.5 bg-[var(--surface)] border border-zinc-800 rounded-xl space-y-1">
+										<span className="text-[10px] font-mono text-zinc-500 uppercase block">{field.label}</span>
+										<div className="flex items-center justify-between gap-2">
+											<span className="text-xs font-mono text-white truncate select-all">
+												{isHidden ? "••••••••••••" : field.value || "—"}
+											</span>
+											<div className="flex items-center gap-1 shrink-0">
+												{field.hidden && (
+													<button
+														type="button"
+														onClick={() => toggleReveal(revealKey)}
+														aria-label={`Toggle ${field.label} visibility`}
+														className="p-1 text-zinc-400 hover:text-white"
+													>
+														{isHidden ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+													</button>
+												)}
+												{field.value && (
+													<button
+														type="button"
+														onClick={() => handleCopy(field.value, field.label)}
+														aria-label={`Copy ${field.label}`}
+														className="p-1 text-zinc-400 hover:text-emerald-400"
+													>
+														{copiedField === field.label ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+													</button>
+												)}
+											</div>
+										</div>
+									</div>
+								);
+							})}
+						</div>
+					</div>
+				)}
+
+				{/* Recovery Codes Checklist */}
+				{item.recoveryCodes && item.recoveryCodes.length > 0 && (
+					<div className="p-4 bg-[var(--surface)] border border-zinc-800 rounded-xl space-y-3">
+						<div className="flex items-center justify-between">
+							<span className="text-[11px] font-mono text-zinc-400 uppercase tracking-wider flex items-center gap-1.5">
+								<KeyRound className="w-3.5 h-3.5 text-emerald-400" />
+								Recovery Codes ({item.recoveryCodes.filter((c) => !c.used).length}/{item.recoveryCodes.length} unused)
+							</span>
+						</div>
+						<div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+							{item.recoveryCodes.map((entry, idx) => (
+								<div
+									key={`${entry.code}-${idx}`}
+									className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[var(--background)] border border-zinc-800 text-xs font-mono"
+								>
+									<button
+										type="button"
+										onClick={() => {
+											if (!onUpdateItem || !item.recoveryCodes) return;
+											const nextCodes = item.recoveryCodes.map((c, i) =>
+												i === idx ? { ...c, used: !c.used } : c
+											);
+											onUpdateItem({ ...item, recoveryCodes: nextCodes });
+										}}
+										className="flex items-center gap-2 min-w-0 text-left"
+										title={entry.used ? "Mark as unused" : "Mark as used"}
+									>
+										{entry.used ? (
+											<CheckSquare className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+										) : (
+											<Square className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+										)}
+										<span className={`truncate ${entry.used ? "line-through text-zinc-500" : "text-zinc-200"}`}>
+											{entry.code}
+										</span>
+									</button>
+									<button
+										type="button"
+										onClick={() => handleCopy(entry.code, `Recovery Code #${idx + 1}`)}
+										aria-label={`Copy recovery code ${idx + 1}`}
+										className="p-1 text-zinc-400 hover:text-emerald-400 shrink-0"
+									>
+										<Copy className="w-3.5 h-3.5" />
+									</button>
+								</div>
+							))}
+						</div>
+					</div>
+				)}
+
 				{item.notes && (
-					<div className="p-4 bg-[#131315]/60 border border-slate-800/60 rounded-xl space-y-1">
-						<span className="text-[11px] font-mono text-slate-400 uppercase">Additional Notes</span>
-						<p className="text-xs text-slate-300 leading-relaxed">{item.notes}</p>
+					<div className="p-4 bg-[var(--surface)] border border-zinc-800 rounded-xl space-y-1">
+						<span className="text-[11px] font-mono text-zinc-400 uppercase">Additional Notes</span>
+						<p className="text-xs text-zinc-300 leading-relaxed max-w-prose">{item.notes}</p>
 					</div>
 				)}
 
 				{item.tags.length > 0 && (
-					<div className="flex items-center gap-2 pt-2">
-						<span className="text-[11px] font-mono text-slate-500 uppercase">Tags:</span>
+					<div className="flex flex-wrap items-center gap-2 pt-2">
+						<span className="text-[11px] font-mono text-zinc-500 uppercase">Tags:</span>
 						{item.tags.map((tag) => (
 							<span
 								key={tag}
-								className="px-2 py-0.5 bg-[#1c1b1d] border border-slate-800 rounded text-[11px] font-mono text-slate-400"
+								className="px-2 py-0.5 bg-[var(--elevated)] border border-zinc-800 rounded text-[11px] font-mono text-zinc-400"
 							>
 								#{tag}
 							</span>
@@ -910,59 +1168,6 @@ export const ItemDetailPane: React.FC<ItemDetailPaneProps> = ({
 					</div>
 				)}
 			</div>
-
-			{/* Delete Confirmation Modal */}
-			{showDeleteConfirmModal && (
-				<div className="fixed inset-0 z-[9999] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 select-none animate-fade-in">
-					<div className="bg-[#131315] border border-red-900/50 rounded-2xl w-full max-w-md shadow-2xl overflow-hidden text-slate-200">
-						{/* Header */}
-						<div className="p-4 border-b border-slate-800 flex items-center justify-between bg-red-950/20">
-							<div className="flex items-center gap-2 text-red-400">
-								<AlertTriangle className="w-5 h-5 shrink-0" />
-								<h3 className="text-sm font-bold text-white">Delete Item</h3>
-							</div>
-							<button
-								onClick={() => setShowDeleteConfirmModal(false)}
-								className="p-1 text-slate-400 hover:text-white rounded-lg transition-colors"
-							>
-								<X className="w-4 h-4" />
-							</button>
-						</div>
-
-						{/* Content */}
-						<div className="p-6 space-y-3 text-xs">
-							<p className="text-slate-200 font-medium text-sm">
-								Delete <strong className="text-white font-mono">{item.title}</strong>?
-							</p>
-							<p className="text-slate-400">
-								This item will be permanently removed.
-							</p>
-						</div>
-
-						{/* Footer Actions */}
-						<div className="p-4 bg-[#09090b] border-t border-slate-800 flex items-center justify-end gap-3">
-							<button
-								type="button"
-								onClick={() => setShowDeleteConfirmModal(false)}
-								className="px-4 py-2 bg-[#1c1b1d] hover:bg-slate-800 text-slate-300 font-semibold rounded-lg text-xs transition-colors"
-							>
-								Cancel
-							</button>
-							<button
-								type="button"
-								onClick={() => {
-									setShowDeleteConfirmModal(false);
-									onDelete(item.id);
-								}}
-								className="px-4 py-2 bg-red-600 hover:bg-red-500 text-white font-bold rounded-lg text-xs transition-colors flex items-center gap-1.5 shadow-lg"
-							>
-								<Trash2 className="w-3.5 h-3.5" />
-								<span>Delete</span>
-							</button>
-						</div>
-					</div>
-				</div>
-			)}
 		</div>
 	);
 };
