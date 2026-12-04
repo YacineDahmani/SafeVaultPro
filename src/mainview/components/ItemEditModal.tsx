@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from "react";
-import { X, Save, KeyRound, CreditCard, Smartphone, FileText, User, RefreshCw, Code2, Plus, Trash2, Upload, FileUp } from "lucide-react";
-import type { VaultItem, VaultItemType, CardSubtype, PersonalInfoVaultItem } from "../../bun/types";
-import { generatePassword } from "../../bun/crypto/vaultCrypto";
+import { X, Save, KeyRound, CreditCard, Smartphone, FileText, User, RefreshCw, Code2, Plus, Trash2, Upload, FileUp, Eye, EyeOff } from "lucide-react";
+import type { VaultItem, VaultItemType, CardSubtype, PersonalInfoVaultItem, CustomField } from "../../bun/types";
+import { evaluatePasswordStrength, generatePassword } from "../../bun/crypto/vaultCrypto";
 import { POPULAR_COUNTRIES, getStatesForCountry, getCitiesForState } from "../data/locations";
 import { VaultItemIcon } from "./VaultItemIcon";
 
@@ -50,14 +50,21 @@ export const ItemEditModal: React.FC<ItemEditModalProps> = ({
 }) => {
 	const [type, setType] = useState<VaultItemType>(defaultType);
 	const [title, setTitle] = useState("");
+	const [titleError, setTitleError] = useState("");
 	const [tagsStr, setTagsStr] = useState("");
 	const [favorite, setFavorite] = useState(false);
 	const [notes, setNotes] = useState("");
+	const [customFields, setCustomFields] = useState<CustomField[]>([]);
+	const [recoveryCodesStr, setRecoveryCodesStr] = useState("");
+	const [isDirty, setIsDirty] = useState(false);
+	const [confirmDiscard, setConfirmDiscard] = useState(false);
+	const [showPasswordInput, setShowPasswordInput] = useState(false);
 
 	// Password fields
 	const [username, setUsername] = useState("");
 	const [password, setPassword] = useState("");
 	const [url, setUrl] = useState("");
+	const [inlineTotpSecret, setInlineTotpSecret] = useState("");
 
 	// Card fields
 	const [subtype, setSubtype] = useState<CardSubtype>(defaultSubtype || "passport");
@@ -132,17 +139,26 @@ export const ItemEditModal: React.FC<ItemEditModalProps> = ({
 	useEffect(() => {
 		setBirthDateError("");
 		setNinError("");
+		setTitleError("");
+		setIsDirty(false);
+		setConfirmDiscard(false);
+		setShowPasswordInput(false);
 		if (item) {
 			setType(item.type);
 			setTitle(item.title);
 			setTagsStr(item.tags.join(", "));
 			setFavorite(item.favorite);
 			setNotes(item.notes || "");
+			setCustomFields(item.customFields ? item.customFields.map((f) => ({ ...f })) : []);
+			setRecoveryCodesStr(
+				item.recoveryCodes ? item.recoveryCodes.map((c) => c.code).join("\n") : ""
+			);
 
 			if (item.type === "password") {
 				setUsername(item.username || "");
 				setPassword(item.password || "");
 				setUrl(item.url || "");
+				setInlineTotpSecret(item.totpSecret || "");
 			} else if (item.type === "card") {
 				setSubtype(item.subtype || "passport");
 				setCardholderName(item.cardholderName || "");
@@ -199,6 +215,9 @@ export const ItemEditModal: React.FC<ItemEditModalProps> = ({
 			setUsername(pInit?.username || "");
 			setPassword(pInit?.password || generatePassword({ length: 20 }));
 			setUrl(pInit?.url || "");
+			setInlineTotpSecret(pInit?.totpSecret || "");
+			setCustomFields([]);
+			setRecoveryCodesStr("");
 
 			setSubtype(pInit?.subtype || defaultSubtype || (initType === "card" ? "credit_card" : "passport"));
 			setCardholderName(pInit?.cardholderName || "");
@@ -218,7 +237,7 @@ export const ItemEditModal: React.FC<ItemEditModalProps> = ({
 
 			setProject(pInit?.project || "");
 			setEnvironment(pInit?.environment || "Development");
-			setEnvContent(pInit?.content || "PORT=8080\nNODE_ENV=development\nAPI_URL=http://localhost:8080/api");
+			setEnvContent(pInit?.content || "");
 
 			setFirstName(pInit?.firstName || "");
 			setLastName(pInit?.lastName || "");
@@ -244,19 +263,47 @@ export const ItemEditModal: React.FC<ItemEditModalProps> = ({
 		}
 	}, [item, defaultType, defaultSubtype, initialValues, isOpen]);
 
+	const requestClose = () => {
+		if (isDirty && !confirmDiscard) {
+			setConfirmDiscard(true);
+			return;
+		}
+		setConfirmDiscard(false);
+		onClose();
+	};
+
+	useEffect(() => {
+		if (!isOpen) return;
+		const onKeyDown = (e: KeyboardEvent) => {
+			if (e.key === "Escape") {
+				e.preventDefault();
+				if (isDirty && !confirmDiscard) {
+					setConfirmDiscard(true);
+				} else {
+					setConfirmDiscard(false);
+					onClose();
+				}
+			}
+		};
+		window.addEventListener("keydown", onKeyDown);
+		return () => window.removeEventListener("keydown", onKeyDown);
+	}, [isOpen, isDirty, confirmDiscard, onClose]);
+
 	if (!isOpen) return null;
 
 	const handleFormSubmit = async (e: React.FormEvent) => {
 		e.preventDefault();
-		if (!title.trim()) return;
+		if (!title.trim()) {
+			setTitleError("Title is required.");
+			return;
+		}
+		setTitleError("");
 
-		// 18-digit NIN validation if provided
 		if (nin && nin.length !== 18) {
 			setNinError("National Identification Number (NIN) must be exactly 18 digits.");
 			return;
 		}
 
-		// Birthdate validation
 		if (birthDate && isFutureDate(birthDate)) {
 			setBirthDateError("Birth date cannot be in the future.");
 			return;
@@ -267,13 +314,28 @@ export const ItemEditModal: React.FC<ItemEditModalProps> = ({
 			.map((t) => t.trim())
 			.filter(Boolean);
 
+		const cleanedCustomFields = customFields
+			.filter((f) => f.label.trim() || f.value.trim())
+			.map((f) => ({ ...f, label: f.label.trim() || "Field" }));
+
+		const existingUsedMap = new Map(
+			(item?.recoveryCodes || []).map((c) => [c.code, c.used])
+		);
+		const parsedRecoveryCodes = recoveryCodesStr
+			.split(/\r?\n/)
+			.map((line) => line.trim())
+			.filter(Boolean)
+			.map((code) => ({ code, used: existingUsedMap.get(code) ?? false }));
+
 		const now = Date.now();
 		const baseItem = {
 			id: item?.id || `item-${Date.now()}`,
-			title,
+			title: title.trim(),
 			favorite,
 			tags,
 			notes,
+			customFields: cleanedCustomFields.length > 0 ? cleanedCustomFields : undefined,
+			recoveryCodes: parsedRecoveryCodes.length > 0 ? parsedRecoveryCodes : undefined,
 			createdAt: item?.createdAt || now,
 			updatedAt: now,
 		};
@@ -287,6 +349,8 @@ export const ItemEditModal: React.FC<ItemEditModalProps> = ({
 				username,
 				password,
 				url,
+				totpSecret: inlineTotpSecret.trim() || undefined,
+				totpPeriod: inlineTotpSecret.trim() ? 30 : undefined,
 			};
 		} else if (type === "card") {
 			payload = {
@@ -371,22 +435,65 @@ export const ItemEditModal: React.FC<ItemEditModalProps> = ({
 	};
 
 	return (
-		<div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in select-none">
-			<div className="bg-[#131315] border border-slate-800 rounded-2xl w-full max-w-lg shadow-2xl flex flex-col max-h-[90vh] text-slate-200">
-				{/* Header */}
-				<div className="p-5 border-b border-slate-800 flex items-center justify-between">
+		<div
+			role="dialog"
+			aria-modal="true"
+			aria-labelledby="item-edit-modal-title"
+			onClick={(e) => {
+				if (e.target === e.currentTarget) requestClose();
+			}}
+			className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4 animate-fade-in select-none"
+		>
+			<div className="bg-[var(--surface)] border border-zinc-800 rounded-xl w-full max-w-lg shadow-2xl flex flex-col max-h-[90vh] text-zinc-200">
+				<div className="p-5 border-b border-zinc-800 flex items-center justify-between">
 					<div>
-						<h2 className="text-base font-bold text-white tracking-wide">
+						<h2 id="item-edit-modal-title" className="text-base font-bold text-white tracking-wide">
 							{item ? "Edit Item" : getModalBadgeTitle()}
 						</h2>
 					</div>
-					<button onClick={onClose} className="p-1.5 text-slate-400 hover:text-white rounded-lg">
-						<X className="w-5 h-5" />
+					<button
+						type="button"
+						onClick={requestClose}
+						aria-label="Close editor"
+						className="p-1.5 text-zinc-400 hover:text-white rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500"
+					>
+						<X className="w-4 h-4" />
 					</button>
 				</div>
 
-				{/* Body */}
-				<form onSubmit={handleFormSubmit} className="p-5 overflow-y-auto space-y-4 flex-1 text-xs">
+				{confirmDiscard && (
+					<div role="alert" className="px-5 py-2.5 bg-amber-950/50 border-b border-amber-800/60 flex items-center justify-between gap-3 text-xs">
+						<span className="text-amber-200">You have unsaved changes. Discard them?</span>
+						<div className="flex items-center gap-2 shrink-0">
+							<button
+								type="button"
+								onClick={() => setConfirmDiscard(false)}
+								className="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-medium"
+							>
+								Keep Editing
+							</button>
+							<button
+								type="button"
+								onClick={() => {
+									setConfirmDiscard(false);
+									onClose();
+								}}
+								className="px-2.5 py-1 rounded bg-red-600 hover:bg-red-500 text-white font-semibold"
+							>
+								Discard
+							</button>
+						</div>
+					</div>
+				)}
+
+				<form
+					noValidate
+					onSubmit={handleFormSubmit}
+					onChange={() => {
+						if (!isDirty) setIsDirty(true);
+					}}
+					className="p-5 overflow-y-auto space-y-4 flex-1 text-xs"
+				>
 					{/* Type Selector (only shown if not locked to a specific category) */}
 					{!item && !isCategoryLocked && (
 						<div>
@@ -452,8 +559,13 @@ export const ItemEditModal: React.FC<ItemEditModalProps> = ({
 						<input
 							type="text"
 							required
+							aria-invalid={Boolean(titleError)}
+							aria-describedby={titleError ? "item-title-error" : undefined}
 							value={title}
-							onChange={(e) => setTitle(e.target.value)}
+							onChange={(e) => {
+								setTitle(e.target.value);
+								if (titleError && e.target.value.trim()) setTitleError("");
+							}}
 							placeholder={
 								type === "password"
 									? "e.g. GitHub, Google, Netflix, Amazon"
@@ -467,8 +579,15 @@ export const ItemEditModal: React.FC<ItemEditModalProps> = ({
 									? "e.g. Backend .env"
 									: "e.g. Personal profile"
 							}
-							className="w-full px-3 py-2 bg-[#09090b] border border-slate-800 rounded-lg text-white font-medium focus:outline-none focus:border-emerald-500"
+							className={`w-full px-3 py-2 bg-[var(--background)] border rounded-lg text-white font-medium focus:outline-none ${
+								titleError ? "border-rose-500 focus:border-rose-400" : "border-zinc-800 focus:border-emerald-500"
+							}`}
 						/>
+						{titleError && (
+							<p id="item-title-error" role="alert" className="text-[11px] text-rose-400 font-mono mt-1">
+								{titleError}
+							</p>
+						)}
 					</div>
 
 					{/* TYPE 1: PASSWORD */}
@@ -487,32 +606,72 @@ export const ItemEditModal: React.FC<ItemEditModalProps> = ({
 
 							<div>
 								<div className="flex justify-between items-center mb-1">
-									<label className="text-slate-400 font-mono">Password</label>
+									<label className="text-zinc-400 font-mono">Password</label>
 									<button
 										type="button"
-										onClick={() => setPassword(generatePassword({ length: 20 }))}
+										onClick={() => {
+											setPassword(generatePassword({ length: 20 }));
+											setIsDirty(true);
+										}}
 										className="text-emerald-400 hover:underline text-[11px] flex items-center gap-1"
 									>
 										<RefreshCw className="w-3 h-3" />
 										<span>Generate Random</span>
 									</button>
 								</div>
-								<input
-									type="text"
-									value={password}
-									onChange={(e) => setPassword(e.target.value)}
-									className="w-full px-3 py-2 bg-[#09090b] border border-slate-800 rounded-lg text-emerald-400 font-mono font-bold focus:outline-none focus:border-emerald-500"
-								/>
+								<div className="relative">
+									<input
+										type={showPasswordInput ? "text" : "password"}
+										value={password}
+										onChange={(e) => setPassword(e.target.value)}
+										className="w-full pl-3 pr-9 py-2 bg-[var(--background)] border border-zinc-800 rounded-lg text-emerald-400 font-mono font-bold focus:outline-none focus:border-emerald-500"
+									/>
+									<button
+										type="button"
+										onClick={() => setShowPasswordInput((v) => !v)}
+										aria-label={showPasswordInput ? "Hide password" : "Show password"}
+										className="absolute inset-y-0 right-0 pr-2.5 flex items-center text-zinc-400 hover:text-white"
+									>
+										{showPasswordInput ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+									</button>
+								</div>
+								{password && (() => {
+									const st = evaluatePasswordStrength(password);
+									return (
+										<div className="mt-1.5 space-y-1">
+											<div className="flex justify-between text-[10px] font-mono">
+												<span className="text-zinc-500 tnum">{st.bits} bits</span>
+												<span className={st.color}>{st.label}</span>
+											</div>
+											<div className="grid grid-cols-4 gap-1 h-1">
+												{[1, 2, 3, 4].map((seg) => (
+													<div key={seg} className={`h-full rounded-full ${seg <= st.level ? st.bg : "bg-zinc-800"}`} />
+												))}
+											</div>
+										</div>
+									);
+								})()}
 							</div>
 
 							<div>
-								<label className="block text-slate-400 font-mono mb-1">Website URL</label>
+								<label className="block text-zinc-400 font-mono mb-1">Website URL</label>
 								<input
 									type="url"
 									value={url}
 									onChange={(e) => setUrl(e.target.value)}
 									placeholder="https://..."
-									className="w-full px-3 py-2 bg-[#09090b] border border-slate-800 rounded-lg text-white font-mono focus:outline-none focus:border-emerald-500"
+									className="w-full px-3 py-2 bg-[var(--background)] border border-zinc-800 rounded-lg text-white font-mono focus:outline-none focus:border-emerald-500"
+								/>
+							</div>
+
+							<div>
+								<label className="block text-zinc-400 font-mono mb-1">Inline 2FA / TOTP Secret (Optional)</label>
+								<input
+									type="text"
+									value={inlineTotpSecret}
+									onChange={(e) => setInlineTotpSecret(e.target.value)}
+									placeholder="Base32 secret (e.g. JBSWY3DPEHPK3PXP)"
+									className="w-full px-3 py-2 bg-[var(--background)] border border-zinc-800 rounded-lg text-emerald-400 font-mono uppercase focus:outline-none focus:border-emerald-500"
 								/>
 							</div>
 						</>
@@ -1315,41 +1474,119 @@ export const ItemEditModal: React.FC<ItemEditModalProps> = ({
 						</>
 					)}
 
-					{/* Tags & Notes */}
+					{/* Custom Fields */}
+					<div className="space-y-2 border-t border-zinc-800/80 pt-3">
+						<div className="flex justify-between items-center">
+							<label className="text-[11px] font-mono text-zinc-400 uppercase">Custom Fields</label>
+							<button
+								type="button"
+								onClick={() => {
+									setCustomFields((prev) => [
+										...prev,
+										{ id: `cf-${Date.now()}-${prev.length}`, label: "", value: "", hidden: false },
+									]);
+									setIsDirty(true);
+								}}
+								className="text-[11px] text-emerald-400 hover:underline flex items-center gap-1 font-mono"
+							>
+								<Plus className="w-3 h-3" />
+								<span>Add Field</span>
+							</button>
+						</div>
+						{customFields.map((field, idx) => (
+							<div key={field.id} className="flex items-center gap-2">
+								<input
+									type="text"
+									value={field.label}
+									onChange={(e) => {
+										const next = [...customFields];
+										next[idx] = { ...next[idx], label: e.target.value };
+										setCustomFields(next);
+									}}
+									placeholder="Label"
+									className="w-28 px-2.5 py-1.5 bg-[var(--background)] border border-zinc-800 rounded-lg text-white font-mono text-xs"
+								/>
+								<input
+									type={field.hidden ? "password" : "text"}
+									value={field.value}
+									onChange={(e) => {
+										const next = [...customFields];
+										next[idx] = { ...next[idx], value: e.target.value };
+										setCustomFields(next);
+									}}
+									placeholder="Value"
+									className="flex-1 px-2.5 py-1.5 bg-[var(--background)] border border-zinc-800 rounded-lg text-white font-mono text-xs"
+								/>
+								<button
+									type="button"
+									onClick={() => {
+										const next = [...customFields];
+										next[idx] = { ...next[idx], hidden: !next[idx].hidden };
+										setCustomFields(next);
+									}}
+									aria-label={field.hidden ? "Make field visible" : "Mask field value"}
+									title={field.hidden ? "Hidden field" : "Visible field"}
+									className={`p-1.5 rounded-lg ${field.hidden ? "text-emerald-400" : "text-zinc-500 hover:text-zinc-200"}`}
+								>
+									{field.hidden ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+								</button>
+								<button
+									type="button"
+									onClick={() => setCustomFields(customFields.filter((_, i) => i !== idx))}
+									aria-label="Remove custom field"
+									className="p-1.5 text-zinc-500 hover:text-red-400 rounded-lg"
+								>
+									<Trash2 className="w-3.5 h-3.5" />
+								</button>
+							</div>
+						))}
+					</div>
+
+					{/* Recovery Codes */}
 					<div>
-						<label className="block text-slate-400 font-mono mb-1">Tags (Comma-separated)</label>
+						<label className="block text-zinc-400 font-mono mb-1">Recovery / Backup Codes (One per line, optional)</label>
+						<textarea
+							rows={3}
+							value={recoveryCodesStr}
+							onChange={(e) => setRecoveryCodesStr(e.target.value)}
+							placeholder={"ABCD-1234\nEFGH-5678"}
+							className="w-full px-3 py-2 bg-[var(--background)] border border-zinc-800 rounded-lg text-white font-mono text-xs focus:outline-none focus:border-emerald-500"
+						/>
+					</div>
+
+					<div>
+						<label className="block text-zinc-400 font-mono mb-1">Tags (Comma-separated)</label>
 						<input
 							type="text"
 							value={tagsStr}
 							onChange={(e) => setTagsStr(e.target.value)}
 							placeholder="Development, Cloud, Identity"
-							className="w-full px-3 py-2 bg-[#09090b] border border-slate-800 rounded-lg text-white font-mono"
+							className="w-full px-3 py-2 bg-[var(--background)] border border-zinc-800 rounded-lg text-white font-mono"
 						/>
 					</div>
 
 					<div>
-						<label className="block text-slate-400 font-mono mb-1">Additional Notes</label>
+						<label className="block text-zinc-400 font-mono mb-1">Additional Notes</label>
 						<input
 							type="text"
 							value={notes}
 							onChange={(e) => setNotes(e.target.value)}
 							placeholder="Optional context..."
-							className="w-full px-3 py-2 bg-[#09090b] border border-slate-800 rounded-lg text-white font-sans"
+							className="w-full px-3 py-2 bg-[var(--background)] border border-zinc-800 rounded-lg text-white font-sans"
 						/>
 					</div>
 
-					{/* Action Buttons */}
-					<div className="pt-4 border-t border-slate-800 flex justify-end gap-2">
+					<div className="pt-4 border-t border-zinc-800 flex justify-end gap-2">
 						<button
 							type="button"
-							onClick={onClose}
-							className="px-4 py-2 bg-[#1c1b1d] hover:bg-slate-800 text-slate-300 font-semibold rounded-lg"
+							onClick={requestClose}
+							className="px-4 py-2 bg-[var(--elevated)] hover:bg-zinc-800 text-zinc-300 font-semibold rounded-lg"
 						>
 							Cancel
 						</button>
 						<button
 							type="submit"
-							className="px-5 py-2 bg-emerald-500 hover:bg-emerald-400 text-[#003824] font-bold rounded-lg flex items-center gap-1.5 shadow-lg"
+							className="px-5 py-2 bg-emerald-500 hover:bg-emerald-400 text-[#003824] font-bold rounded-lg flex items-center gap-1.5"
 						>
 							<Save className="w-4 h-4" />
 							<span>Save</span>
