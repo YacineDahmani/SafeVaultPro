@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { Sidebar } from "../components/Sidebar";
 import { ItemList } from "../components/ItemList";
 import { ItemDetailPane } from "../components/ItemDetailPane";
@@ -8,6 +8,7 @@ import { GeneratorPane } from "../components/GeneratorPane";
 import { ItemEditModal } from "../components/ItemEditModal";
 import { OcrModal } from "../components/OcrModal";
 import { ExtensionModal } from "../components/ExtensionModal";
+import { CommandPalette } from "../components/CommandPalette";
 import { Toast } from "../components/Toast";
 import { useVault } from "../hooks/useVault";
 
@@ -17,8 +18,59 @@ interface MainWorkspaceProps {
 
 export const MainWorkspace: React.FC<MainWorkspaceProps> = ({ vault }) => {
 	const [isExtensionModalOpen, setIsExtensionModalOpen] = useState(false);
+	const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
 
-	// Calculate counts for categories (separating credit_cards vs ids) using complete allItems array
+	// Global keyboard shortcuts (Ctrl+K, Ctrl+N, Ctrl+L, ArrowUp/ArrowDown list navigation)
+	useEffect(() => {
+		const onKeyDown = (e: KeyboardEvent) => {
+			const isMod = e.ctrlKey || e.metaKey;
+			const target = e.target as HTMLElement | null;
+			const isTyping =
+				target &&
+				(target.tagName === "INPUT" ||
+					target.tagName === "TEXTAREA" ||
+					target.tagName === "SELECT" ||
+					target.isContentEditable);
+
+			if (isMod && e.key.toLowerCase() === "k") {
+				e.preventDefault();
+				setIsCommandPaletteOpen((v) => !v);
+				return;
+			}
+			if (isMod && e.key.toLowerCase() === "n") {
+				e.preventDefault();
+				vault.openCreateModal();
+				return;
+			}
+			if (isMod && e.key.toLowerCase() === "l") {
+				e.preventDefault();
+				vault.lock();
+				return;
+			}
+
+			const anyModalOpen =
+				isCommandPaletteOpen ||
+				isExtensionModalOpen ||
+				vault.isEditModalOpen ||
+				vault.isGeneratorOpen ||
+				vault.isOcrModalOpen;
+
+			if (!isTyping && !anyModalOpen && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+				if (vault.items.length === 0) return;
+				e.preventDefault();
+				const curIdx = vault.items.findIndex((i) => i.id === vault.selectedItemId);
+				const nextIdx =
+					e.key === "ArrowDown"
+						? curIdx < 0 ? 0 : (curIdx + 1) % vault.items.length
+						: curIdx <= 0 ? vault.items.length - 1 : curIdx - 1;
+				vault.setSelectedItemId(vault.items[nextIdx].id);
+			}
+		};
+
+		window.addEventListener("keydown", onKeyDown);
+		return () => window.removeEventListener("keydown", onKeyDown);
+	}, [vault, isCommandPaletteOpen, isExtensionModalOpen]);
+
 	const itemCounts = {
 		all: vault.allItems.length,
 		passwords: vault.allItems.filter((i) => i.type === "password").length,
@@ -29,13 +81,12 @@ export const MainWorkspace: React.FC<MainWorkspaceProps> = ({ vault }) => {
 		totp: vault.allItems.filter((i) => i.type === "totp").length,
 		env_files: vault.allItems.filter((i) => i.type === "env").length,
 		favorites: vault.allItems.filter((i) => i.favorite).length,
+		trash: vault.trashedItems.length,
 	};
 
 	return (
-		<div className="flex-1 min-h-0 h-full w-full bg-[#09090b] flex flex-col overflow-hidden select-none">
-			{/* Main 3-Column Grid */}
+		<div className="flex-1 min-h-0 h-full w-full bg-[var(--background)] flex flex-col overflow-hidden select-none">
 			<div className="flex-1 min-h-0 flex overflow-hidden">
-				{/* 1. Left Sidebar Navigation */}
 				<Sidebar
 					activeCategory={vault.activeCategory}
 					setActiveCategory={vault.setActiveCategory}
@@ -46,10 +97,12 @@ export const MainWorkspace: React.FC<MainWorkspaceProps> = ({ vault }) => {
 					onOpenOcr={() => vault.setIsOcrModalOpen(true)}
 					onOpenSettings={() => vault.setActiveCategory("settings")}
 					onOpenExtensionModal={() => setIsExtensionModalOpen(true)}
+					onOpenCommandPalette={() => setIsCommandPaletteOpen(true)}
+					clipboardCountdown={vault.clipboardCountdown}
+					onClearClipboard={vault.clearClipboardNow}
 					itemCounts={itemCounts}
 				/>
 
-				{/* 2. Middle Pane & 3. Right Pane workspace */}
 				{vault.activeCategory === "dashboard" ? (
 					<DashboardOverview
 						items={vault.allItems}
@@ -81,7 +134,6 @@ export const MainWorkspace: React.FC<MainWorkspaceProps> = ({ vault }) => {
 					/>
 				) : (
 					<div className="flex-1 flex min-w-0 h-full min-h-0 overflow-hidden">
-						{/* Middle Column Item List (Shown always on md+, or on small screens when no item is selected) */}
 						<div className={`h-full min-h-0 ${vault.selectedItemId ? "hidden md:flex" : "flex w-full md:w-auto"}`}>
 							<ItemList
 								items={vault.items}
@@ -93,15 +145,21 @@ export const MainWorkspace: React.FC<MainWorkspaceProps> = ({ vault }) => {
 								onNewItem={() => vault.openCreateModal()}
 								onToggleFavorite={vault.toggleFavorite}
 								onCopySecret={vault.copySecret}
+								onEmptyTrash={vault.emptyTrash}
+								onBulkDelete={vault.bulkDeleteItems}
+								onBulkFavorite={vault.bulkToggleFavorite}
+								onBulkTag={vault.bulkAddTag}
 							/>
 						</div>
 
-						{/* Right Column Details Pane (Shown always on md+, or on small screens when an item is selected) */}
 						<div className={`flex-1 h-full min-h-0 min-w-0 ${!vault.selectedItemId ? "hidden md:flex" : "flex w-full"}`}>
 							<ItemDetailPane
 								item={vault.selectedItem}
 								onEdit={vault.openEditModal}
 								onDelete={vault.deleteItem}
+								onRestore={vault.restoreItem}
+								onPermanentDelete={vault.permanentlyDeleteItem}
+								onUpdateItem={vault.saveItem}
 								onToggleFavorite={vault.toggleFavorite}
 								onCopySecret={vault.copySecret}
 								onBack={() => vault.setSelectedItemId(null)}
@@ -111,14 +169,28 @@ export const MainWorkspace: React.FC<MainWorkspaceProps> = ({ vault }) => {
 				)}
 			</div>
 
-			{/* Slide-over Password Generator */}
+			<CommandPalette
+				isOpen={isCommandPaletteOpen}
+				items={vault.allItems}
+				onClose={() => setIsCommandPaletteOpen(false)}
+				onSelectItem={(id) => {
+					vault.setActiveCategory("all");
+					vault.setSelectedItemId(id);
+				}}
+				onCopySecret={vault.copySecret}
+				onNewItem={() => vault.openCreateModal()}
+				onOpenGenerator={() => vault.setIsGeneratorOpen(true)}
+				onOpenHealth={() => vault.setActiveCategory("dashboard")}
+				onOpenSettings={() => vault.setActiveCategory("settings")}
+				onLock={vault.lock}
+			/>
+
 			<GeneratorPane
 				isOpen={vault.isGeneratorOpen}
 				onClose={() => vault.setIsGeneratorOpen(false)}
 				onCopySecret={vault.copySecret}
 			/>
 
-			{/* Edit/Create Item Modal (Contextually locked to active category) */}
 			<ItemEditModal
 				isOpen={vault.isEditModalOpen}
 				item={vault.editingItem}
@@ -132,7 +204,6 @@ export const MainWorkspace: React.FC<MainWorkspaceProps> = ({ vault }) => {
 				}}
 			/>
 
-			{/* OCR 2FA QR Scanner Modal */}
 			<OcrModal
 				isOpen={vault.isOcrModalOpen}
 				onClose={() => vault.setIsOcrModalOpen(false)}
@@ -141,14 +212,21 @@ export const MainWorkspace: React.FC<MainWorkspaceProps> = ({ vault }) => {
 				}}
 			/>
 
-			{/* Browser Extension Management & Setup Modal */}
 			<ExtensionModal
 				isOpen={isExtensionModalOpen}
 				onClose={() => setIsExtensionModalOpen(false)}
 			/>
 
-			{/* Clipboard Toast Banner */}
-			{vault.toast && <Toast message={vault.toast.message} type={vault.toast.type} action={vault.toast.action} />}
+			{vault.toast && (
+				<Toast
+					message={vault.toast.message}
+					type={vault.toast.type}
+					action={vault.toast.action}
+					onDismiss={vault.dismissToast}
+					onPause={vault.pauseToast}
+					onResume={vault.resumeToast}
+				/>
+			)}
 		</div>
 	);
 };
