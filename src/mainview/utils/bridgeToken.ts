@@ -4,6 +4,14 @@ let runtimeBridgeToken = "";
 
 function initBridgeToken(): void {
 	if (typeof window === "undefined") return;
+
+	const preloaded = (window as unknown as { __SAFEVAULT_BRIDGE_TOKEN__?: unknown }).__SAFEVAULT_BRIDGE_TOKEN__;
+	if (typeof preloaded === "string" && preloaded.startsWith("sv_tok_")) {
+		runtimeBridgeToken = preloaded;
+		vaultBackend.setBridgeAuthToken(preloaded);
+		return;
+	}
+
 	const hash = window.location.hash || "";
 	if (!hash) return;
 

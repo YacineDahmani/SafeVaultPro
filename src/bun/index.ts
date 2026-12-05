@@ -11,20 +11,19 @@ const DEV_SERVER_URL = `http://localhost:${DEV_SERVER_PORT}`;
 
 // Check if Vite dev server is running for HMR
 async function getMainViewUrl(): Promise<string> {
-	const tokenHash = `#bridgeToken=${encodeURIComponent(getBridgeAuthToken())}`;
 	const channel = await Updater.localInfo.channel();
 	if (channel === "dev") {
 		try {
 			await fetch(DEV_SERVER_URL, { method: "HEAD" });
 			console.log(`HMR enabled: Using Vite dev server at ${DEV_SERVER_URL}`);
-			return `${DEV_SERVER_URL}${tokenHash}`;
+			return DEV_SERVER_URL;
 		} catch {
 			console.log(
 				"Vite dev server not running. Run 'npm run dev:hmr' for HMR support.",
 			);
 		}
 	}
-	return `views://mainview/index.html${tokenHash}`;
+	return "views://mainview/index.html";
 }
 
 // Calculate dynamic initial window dimensions matching user's display work area
@@ -34,6 +33,7 @@ const initialFrame = getInitialFrame();
 export const mainWindow = new BrowserWindow({
 	title: "SafeVaultPro",
 	url,
+	preload: `window.__SAFEVAULT_BRIDGE_TOKEN__ = ${JSON.stringify(getBridgeAuthToken())};`,
 	titleBarStyle: "hiddenInset",
 	styleMask: {
 		Titled: true,
