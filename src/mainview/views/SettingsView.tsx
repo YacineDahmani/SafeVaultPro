@@ -22,10 +22,12 @@ import {
 	AlertOctagon,
 } from "lucide-react";
 import { clearVaultBackup, getVaultMetadata, saveEncryptedVault, saveVaultMetadata } from "../../bun/db/vaultStorage";
-import { deriveMasterKey, calculatePasswordEntropy, generateSaltHex } from "../../bun/crypto/vaultCrypto";
+import { decryptVaultData, deriveMasterKey, evaluatePasswordStrength, generateSaltHex } from "../../bun/crypto/vaultCrypto";
 import { vaultBackend } from "../../bun/vaultBackendApi";
+import type { VaultItem } from "../../bun/types";
 import type { useVault } from "../hooks/useVault";
 import { getBridgeAuthHeaders, getBridgeAuthToken } from "../utils/bridgeToken";
+import { parseExternalVaultFile, type ImportParseResult } from "../utils/vaultImporter";
 
 interface SettingsViewProps {
 	vault: ReturnType<typeof useVault>;
@@ -59,8 +61,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vault, onBack }) => 
 	// Reload seed confirm modal state
 	const [showReloadConfirmModal, setShowReloadConfirmModal] = useState(false);
 
-	// Factory reset confirm phrase state
 	const [wipePhrase, setWipePhrase] = useState("");
+	const [kdfApplyPassword, setKdfApplyPassword] = useState("");
+	const [isApplyingKdf, setIsApplyingKdf] = useState(false);
+
+	// External CSV/Bitwarden import preview state
+	const [importPreview, setImportPreview] = useState<ImportParseResult | null>(null);
+	const [isImporting, setIsImporting] = useState(false);
+
+	// Backup restore mode (replace vs merge)
+	const [restoreMode, setRestoreMode] = useState<"replace" | "merge">("replace");
+	const [mergeBackupPassword, setMergeBackupPassword] = useState("");
+	const [pendingMergeBackup, setPendingMergeBackup] = useState<{ metadata: any; encryptedStore: any } | null>(null);
+	const [isMergingBackup, setIsMergingBackup] = useState(false);
 
 	// Bridge connection ping state
 	const [isPingingBridge, setIsPingingBridge] = useState(false);
@@ -360,12 +373,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vault, onBack }) => 
 					throw new Error("Invalid SafeVault backup structure or corrupted cryptographic fields.");
 				}
 
+				if (restoreMode === "merge") {
+					setPendingMergeBackup({ metadata: meta, encryptedStore: store });
+					showToast("Backup verified. Enter its master password below to merge items.", "info");
+					return;
+				}
+
 				localStorage.setItem("safevault_metadata", JSON.stringify(meta));
 				localStorage.setItem("safevault_encrypted_store", JSON.stringify(store));
 				clearVaultBackup();
 
 				vault.lock();
-				showToast("Vault restored from backup! Enter the backup master password to unlock.", "success");
+				showToast("Vault restored from backup. Enter the backup master password to unlock.", "success");
 			} catch (err: any) {
 				showToast(`Restore failed: ${err.message}`, "warning");
 			}
@@ -401,8 +420,81 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vault, onBack }) => 
 		window.location.reload();
 	};
 
-	const passEntropy = calculatePasswordEntropy(newPassword);
+	const handleMergeBackupSubmit = async (e: React.FormEvent) => {
+		e.preventDefault();
+		if (!pendingMergeBackup || !mergeBackupPassword) return;
+		setIsMergingBackup(true);
+		try {
+			const { metadata: bMeta, encryptedStore: bStore } = pendingMergeBackup;
+			const key = await deriveMasterKey(mergeBackupPassword, bMeta.saltHex, bMeta.params);
+			const decrypted = await decryptVaultData<VaultItem[]>(bStore, key);
+			if (!Array.isArray(decrypted)) throw new Error("Backup payload did not contain an item list.");
+			const { added, updated } = await vault.mergeImportedItems(decrypted);
+			setPendingMergeBackup(null);
+			setMergeBackupPassword("");
+			showToast(`Merged backup: ${added} added, ${updated} updated.`, "success");
+		} catch (err: any) {
+			showToast(`Merge failed: ${err.message || "Incorrect backup password"}`, "warning");
+		} finally {
+			setIsMergingBackup(false);
+		}
+	};
+
+	const handleExternalFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+		const file = e.target.files?.[0];
+		if (!file) return;
+		const reader = new FileReader();
+		reader.onload = (evt) => {
+			try {
+				const text = String(evt.target?.result || "");
+				const parsed = parseExternalVaultFile(file.name, text);
+				setImportPreview(parsed);
+				showToast(`Parsed ${parsed.items.length} items from ${file.name}`, "info");
+			} catch (err: any) {
+				setImportPreview(null);
+				showToast(`Import parse failed: ${err.message}`, "warning");
+			}
+		};
+		reader.readAsText(file);
+		e.target.value = "";
+	};
+
+	const handleConfirmExternalImport = async () => {
+		if (!importPreview || importPreview.items.length === 0) return;
+		setIsImporting(true);
+		try {
+			const { added, updated } = await vault.mergeImportedItems(importPreview.items);
+			setImportPreview(null);
+			showToast(`Imported ${added} items (${updated} updated).`, "success");
+		} catch (err: any) {
+			showToast(`Import failed: ${err.message}`, "warning");
+		} finally {
+			setIsImporting(false);
+		}
+	};
+
+	const handleApplyKdfToVault = async (e: React.FormEvent) => {
+		e.preventDefault();
+		if (!kdfApplyPassword) return;
+		setIsApplyingKdf(true);
+		try {
+			await vaultBackend.reencryptWithCurrentKdf(kdfApplyPassword);
+			setKdfApplyPassword("");
+			showToast("Vault re-encrypted with updated Argon2id parameters.", "success");
+		} catch (err: any) {
+			showToast(err.message || "Failed to re-encrypt vault.", "warning");
+		} finally {
+			setIsApplyingKdf(false);
+		}
+	};
+
+	const passStrength = evaluatePasswordStrength(newPassword);
 	const metadata = getVaultMetadata();
+	const kdfNeedsReencrypt = Boolean(
+		metadata &&
+			(metadata.params.memorySize !== settings.argon2Memory ||
+				metadata.params.iterations !== settings.argon2Iterations)
+	);
 
 	// Calculate storage statistics
 	const rawEncryptedStore = typeof localStorage !== "undefined" ? localStorage.getItem("safevault_encrypted_store") : null;
@@ -413,7 +505,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vault, onBack }) => 
 		{ id: "security" as const, label: "Security", icon: Shield, desc: "Auto-lock & clipboard" },
 		{ id: "password" as const, label: "Master Password", icon: KeyRound, desc: "Change password" },
 		{ id: "kdf" as const, label: "Key Derivation", icon: Cpu, desc: "Argon2id settings" },
-		{ id: "backup" as const, label: "Backup & Export", icon: Download, desc: "JSON & CSV exports" },
+		{ id: "backup" as const, label: "Backup & Import", icon: Download, desc: "Encrypted JSON & imports" },
 		{ id: "extension" as const, label: "Browser Extension", icon: Puzzle, desc: "Bridge connection" },
 		{ id: "diagnostics" as const, label: "Data & Reset", icon: Terminal, desc: "Storage info & reset" },
 	];
@@ -780,13 +872,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vault, onBack }) => 
 									{newPassword.length > 0 && (
 										<div className="mt-2 space-y-1.5">
 											<div className="flex justify-between text-[11px] font-mono">
-												<span className="text-slate-400">Entropy: {passEntropy} bits</span>
-												<span className={passEntropy >= 60 ? "text-emerald-400 font-bold" : "text-amber-400 font-bold"}>
-													{passEntropy >= 80 ? "Very Strong" : passEntropy >= 60 ? "Strong" : "Weak"}
+												<span className="text-zinc-400 tnum">Entropy: {passStrength.bits} bits</span>
+												<span className={`${passStrength.color} font-bold`}>
+													{passStrength.label}
 												</span>
 											</div>
-											<div className="w-full h-1.5 bg-[#09090b] rounded-full overflow-hidden flex gap-1">
-												<div className={`h-full rounded-full transition-all duration-300 ${passEntropy > 0 ? (passEntropy >= 60 ? "bg-emerald-500" : "bg-amber-500") : "bg-slate-800"}`} style={{ width: `${Math.min(100, (passEntropy / 90) * 100)}%` }} />
+											<div className="grid grid-cols-4 gap-1 h-1.5">
+												{[1, 2, 3, 4].map((seg) => (
+													<div
+														key={seg}
+														className={`h-full rounded-full transition-colors ${
+															seg <= passStrength.level ? passStrength.bg : "bg-zinc-800"
+														}`}
+													/>
+												))}
 											</div>
 										</div>
 									)}
@@ -902,6 +1001,40 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vault, onBack }) => 
 										<span>8 (High)</span>
 									</div>
 								</div>
+
+								<form onSubmit={handleApplyKdfToVault} className="pt-4 border-t border-slate-800 space-y-3">
+									<div className="flex items-center justify-between gap-2">
+										<div>
+											<h4 className="text-xs font-bold text-white font-mono">Apply Parameters to Existing Vault</h4>
+											<p className="text-[11px] text-slate-400 mt-0.5">
+												{kdfNeedsReencrypt
+													? "Your vault is still encrypted with previous Argon2id settings. Re-encrypt now to apply."
+													: "Current vault encryption matches these Argon2id parameters."}
+											</p>
+										</div>
+										{kdfNeedsReencrypt && (
+											<span className="px-2 py-0.5 rounded text-[10px] font-mono bg-amber-950/60 border border-amber-800/60 text-amber-300 shrink-0">
+												Pending Re-encrypt
+											</span>
+										)}
+									</div>
+									<div className="flex items-center gap-2">
+										<input
+											type="password"
+											value={kdfApplyPassword}
+											onChange={(e) => setKdfApplyPassword(e.target.value)}
+											placeholder="Confirm current master password"
+											className="flex-1 px-3 py-2 bg-[#09090b] border border-slate-800 focus:border-emerald-500 rounded-lg text-white font-mono text-xs focus:outline-none"
+										/>
+										<button
+											type="submit"
+											disabled={isApplyingKdf || !kdfApplyPassword}
+											className="px-4 py-2 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-[#003824] font-bold rounded-lg text-xs transition-colors shrink-0"
+										>
+											{isApplyingKdf ? "Re-encrypting..." : "Apply & Re-encrypt"}
+										</button>
+									</div>
+								</form>
 							</div>
 
 							{/* Interactive Benchmark Box */}
@@ -1012,16 +1145,129 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vault, onBack }) => 
 							</div>
 
 							{/* Restore Backup */}
-							<div className="p-5 bg-[#131315] border border-slate-800/80 rounded-2xl space-y-3">
-								<h3 className="text-xs font-bold text-white uppercase tracking-wider font-mono">
-									Restore Backup
-								</h3>
+							<div className="p-5 bg-[#131315] border border-slate-800/80 rounded-2xl space-y-4">
+								<div className="flex items-center justify-between gap-3">
+									<h3 className="text-xs font-bold text-white uppercase tracking-wider font-mono">
+										Restore SafeVault Backup
+									</h3>
+									<div className="flex items-center gap-1 bg-[#09090b] p-1 rounded-lg border border-slate-800 text-[11px] font-mono">
+										<button
+											type="button"
+											onClick={() => {
+												setRestoreMode("replace");
+												setPendingMergeBackup(null);
+											}}
+											className={`px-2.5 py-1 rounded transition-colors ${
+												restoreMode === "replace" ? "bg-[#1c1b1d] text-white font-bold" : "text-slate-400 hover:text-white"
+											}`}
+										>
+											Replace
+										</button>
+										<button
+											type="button"
+											onClick={() => setRestoreMode("merge")}
+											className={`px-2.5 py-1 rounded transition-colors ${
+												restoreMode === "merge" ? "bg-emerald-500/20 text-emerald-300 font-bold" : "text-slate-400 hover:text-white"
+											}`}
+										>
+											Merge
+										</button>
+									</div>
+								</div>
+
 								<label className="border-2 border-dashed border-slate-800 hover:border-emerald-500/50 rounded-xl p-6 flex flex-col items-center justify-center text-center cursor-pointer bg-[#09090b] transition-all group">
 									<Upload className="w-6 h-6 text-slate-500 group-hover:text-emerald-400 mb-2 transition-colors" />
-									<span className="text-xs font-semibold text-slate-300">Select backup file (.json) to restore</span>
-									<span className="text-[10px] text-slate-500 font-mono mt-1">Replaces current vault</span>
+									<span className="text-xs font-semibold text-slate-300">Select SafeVault backup file (.json)</span>
+									<span className="text-[10px] text-slate-500 font-mono mt-1">
+										{restoreMode === "merge"
+											? "Adds missing items and updates older entries"
+											: "Replaces entire local vault"}
+									</span>
 									<input type="file" accept=".json" onChange={handleImportBackup} className="hidden" />
 								</label>
+
+								{pendingMergeBackup && (
+									<form onSubmit={handleMergeBackupSubmit} className="p-4 bg-[#09090b] border border-emerald-800/60 rounded-xl space-y-3">
+										<p className="text-xs text-slate-300">
+											Enter the master password for this backup file to decrypt and merge its items:
+										</p>
+										<div className="flex items-center gap-2">
+											<input
+												type="password"
+												value={mergeBackupPassword}
+												onChange={(e) => setMergeBackupPassword(e.target.value)}
+												placeholder="Backup master password"
+												className="flex-1 px-3 py-2 bg-[#131315] border border-slate-700 rounded-lg text-white font-mono text-xs focus:outline-none focus:border-emerald-500"
+											/>
+											<button
+												type="submit"
+												disabled={isMergingBackup || !mergeBackupPassword}
+												className="px-4 py-2 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-[#003824] font-bold rounded-lg text-xs"
+											>
+												{isMergingBackup ? "Merging..." : "Decrypt & Merge"}
+											</button>
+										</div>
+									</form>
+								)}
+							</div>
+
+							{/* Import from Chrome / Bitwarden / 1Password CSV or Bitwarden JSON */}
+							<div className="p-5 bg-[#131315] border border-slate-800/80 rounded-2xl space-y-4">
+								<div>
+									<h3 className="text-xs font-bold text-white uppercase tracking-wider font-mono">
+										Import from Other Managers
+									</h3>
+									<p className="text-xs text-slate-400 mt-0.5">
+										Import passwords locally from Chrome, Edge, Firefox, 1Password CSV, or Bitwarden JSON exports.
+									</p>
+								</div>
+
+								<label className="border-2 border-dashed border-slate-800 hover:border-sky-500/50 rounded-xl p-5 flex flex-col items-center justify-center text-center cursor-pointer bg-[#09090b] transition-colors group">
+									<Upload className="w-6 h-6 text-slate-500 group-hover:text-sky-400 mb-2 transition-colors" />
+									<span className="text-xs font-semibold text-slate-300">Select CSV or Bitwarden JSON file</span>
+									<span className="text-[10px] text-slate-500 font-mono mt-1">Parsed 100% locally in memory</span>
+									<input type="file" accept=".csv,.json,text/csv,application/json" onChange={handleExternalFileSelect} className="hidden" />
+								</label>
+
+								{importPreview && (
+									<div className="p-4 bg-[#09090b] border border-sky-800/60 rounded-xl space-y-3 text-xs">
+										<div className="flex items-center justify-between font-mono">
+											<span className="text-sky-300 font-bold">
+												Ready to import {importPreview.items.length} items ({importPreview.format})
+											</span>
+											{importPreview.skipped > 0 && (
+												<span className="text-slate-500">{importPreview.skipped} skipped</span>
+											)}
+										</div>
+										<div className="space-y-1 max-h-28 overflow-y-auto font-mono text-[11px] text-slate-400">
+											{importPreview.items.slice(0, 6).map((it) => (
+												<div key={it.id} className="truncate">
+													• {it.title} ({it.type})
+												</div>
+											))}
+											{importPreview.items.length > 6 && (
+												<div className="text-slate-500">...and {importPreview.items.length - 6} more</div>
+											)}
+										</div>
+										<div className="flex items-center justify-end gap-2">
+											<button
+												type="button"
+												onClick={() => setImportPreview(null)}
+												className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg font-medium"
+											>
+												Cancel
+											</button>
+											<button
+												type="button"
+												disabled={isImporting}
+												onClick={handleConfirmExternalImport}
+												className="px-4 py-1.5 bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-[#003824] font-bold rounded-lg"
+											>
+												{isImporting ? "Importing..." : `Import ${importPreview.items.length} Items`}
+											</button>
+										</div>
+									</div>
+								)}
 							</div>
 						</div>
 					)}
@@ -1043,7 +1289,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vault, onBack }) => 
 							<div className="p-5 bg-[#131315] border border-slate-800/80 rounded-2xl space-y-4">
 								<div className="flex items-center justify-between">
 									<div className="flex items-center gap-3">
-										<div className={`w-3 h-3 rounded-full ${bridgeStatus === "online" ? "bg-emerald-500 animate-pulse shadow-[0_0_8px_rgba(16,185,129,0.5)]" : "bg-red-500"}`} />
+										<div className={`w-2.5 h-2.5 rounded-full ${bridgeStatus === "online" ? "bg-emerald-500" : "bg-red-500"}`} />
 										<div>
 											<div className="text-xs font-bold text-white font-mono">
 												Status: {bridgeStatus === "online" ? "Online" : "Offline"}
