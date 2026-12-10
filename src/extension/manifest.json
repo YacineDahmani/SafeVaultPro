@@ -4,6 +4,7 @@
 	"version": "1.0.0",
 	"description": "Smart autofill for passwords, 2FA codes, credit cards, and personal profiles linked locally to SafeVaultPro desktop app.",
 	"permissions": [
+		"alarms",
 		"storage",
 		"activeTab",
 		"scripting"

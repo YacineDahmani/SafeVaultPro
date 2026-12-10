@@ -130,10 +130,9 @@ async function buildStatusIconData(stateKey) {
 	return imageData;
 }
 
-// Update action icon status dot and tooltip based on desktop app connection
-async function updateBadgeState() {
-	const status = await fetchServerStatus();
-	const stateKey = !status.connected
+// Apply action icon status dot and tooltip from a fetched status object
+async function applyBadgeState(status) {
+	const stateKey = !status?.connected
 		? "disconnected"
 		: !status.unlocked
 			? "locked"
@@ -156,13 +155,22 @@ async function updateBadgeState() {
 	}
 }
 
-// Check status every 15 seconds
-chrome.alarms?.create("statusCheck", { periodInMinutes: 0.25 });
+// Update action icon status dot and tooltip based on desktop app connection
+async function updateBadgeState() {
+	const status = await fetchServerStatus();
+	await applyBadgeState(status);
+}
+
+// Check status every 30 seconds (MV3 minimum alarm period)
+chrome.alarms?.create("statusCheck", { periodInMinutes: 0.5 });
 chrome.alarms?.onAlarm.addListener((alarm) => {
 	if (alarm.name === "statusCheck") {
 		updateBadgeState();
 	}
 });
+
+chrome.runtime.onStartup?.addListener(() => updateBadgeState());
+chrome.runtime.onInstalled?.addListener(() => updateBadgeState());
 
 // Update badge on extension load
 updateBadgeState();
@@ -170,7 +178,10 @@ updateBadgeState();
 // Message listener from content script and popup
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 	if (message.action === "GET_STATUS") {
-		fetchServerStatus().then((status) => sendResponse(status));
+		fetchServerStatus().then((status) => {
+			applyBadgeState(status);
+			sendResponse(status);
+		});
 		return true;
 	}
 
