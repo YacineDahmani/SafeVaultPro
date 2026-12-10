@@ -57,18 +57,102 @@ async function fetchServerStatus() {
 	}
 }
 
-// Update action badge state based on desktop app connection
+const ICON_STATES = {
+	disconnected: {
+		dotColor: "#ef4444",
+		title: "SafeVaultPro — Disconnected (open desktop app)",
+		dimAlpha: 0.6,
+		grayscale: true,
+	},
+	locked: {
+		dotColor: "#f59e0b",
+		title: "SafeVaultPro — Vault locked",
+		dimAlpha: 0.78,
+		grayscale: false,
+	},
+	unlocked: {
+		dotColor: "#10b981",
+		title: "SafeVaultPro — Unlocked & ready",
+		dimAlpha: 1,
+		grayscale: false,
+	},
+};
+
+const iconBitmapCache = new Map();
+const iconImageDataCache = new Map();
+let lastBadgeState = "";
+
+async function getIconBitmap(size) {
+	if (iconBitmapCache.has(size)) return iconBitmapCache.get(size);
+	const res = await fetch(chrome.runtime.getURL(`icon-${size}.png`));
+	const blob = await res.blob();
+	const bitmap = await createImageBitmap(blob);
+	iconBitmapCache.set(size, bitmap);
+	return bitmap;
+}
+
+async function buildStatusIconData(stateKey) {
+	if (iconImageDataCache.has(stateKey)) return iconImageDataCache.get(stateKey);
+	const cfg = ICON_STATES[stateKey];
+	const imageData = {};
+
+	for (const size of [16, 32]) {
+		const bitmap = await getIconBitmap(size);
+		const canvas = new OffscreenCanvas(size, size);
+		const ctx = canvas.getContext("2d");
+
+		ctx.save();
+		if (cfg.grayscale) ctx.filter = "grayscale(100%)";
+		ctx.globalAlpha = cfg.dimAlpha;
+		ctx.drawImage(bitmap, 0, 0, size, size);
+		ctx.restore();
+
+		// Small corner status dot with a dark ring so it reads cleanly on any toolbar theme
+		const scale = size / 16;
+		const r = 2.5 * scale;
+		const cx = size - r - 0.5 * scale;
+		const cy = size - r - 0.5 * scale;
+
+		ctx.beginPath();
+		ctx.arc(cx, cy, r + 1 * scale, 0, Math.PI * 2);
+		ctx.fillStyle = "#0f172a";
+		ctx.fill();
+
+		ctx.beginPath();
+		ctx.arc(cx, cy, r, 0, Math.PI * 2);
+		ctx.fillStyle = cfg.dotColor;
+		ctx.fill();
+
+		imageData[size] = ctx.getImageData(0, 0, size, size);
+	}
+
+	iconImageDataCache.set(stateKey, imageData);
+	return imageData;
+}
+
+// Update action icon status dot and tooltip based on desktop app connection
 async function updateBadgeState() {
 	const status = await fetchServerStatus();
-	if (!status.connected) {
-		chrome.action.setBadgeText({ text: "OFF" });
-		chrome.action.setBadgeBackgroundColor({ color: "#ef4444" });
-	} else if (!status.unlocked) {
-		chrome.action.setBadgeText({ text: "LOCK" });
-		chrome.action.setBadgeBackgroundColor({ color: "#f59e0b" });
-	} else {
-		chrome.action.setBadgeText({ text: "ON" });
-		chrome.action.setBadgeBackgroundColor({ color: "#10b981" });
+	const stateKey = !status.connected
+		? "disconnected"
+		: !status.unlocked
+			? "locked"
+			: "unlocked";
+
+	if (stateKey === lastBadgeState) return;
+	lastBadgeState = stateKey;
+
+	const cfg = ICON_STATES[stateKey];
+	chrome.action.setBadgeText({ text: "" });
+	chrome.action.setTitle({ title: cfg.title });
+
+	if (typeof OffscreenCanvas !== "undefined") {
+		try {
+			const imageData = await buildStatusIconData(stateKey);
+			await chrome.action.setIcon({ imageData });
+		} catch (e) {
+			console.warn("Failed to render status icon:", e);
+		}
 	}
 }
 
