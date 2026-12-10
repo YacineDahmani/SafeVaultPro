@@ -1,8 +1,8 @@
 const API_BASE = "http://localhost:48920/api";
 let cachedAuthToken = "";
 
-async function getAuthToken() {
-	if (cachedAuthToken) return cachedAuthToken;
+async function getAuthToken(forceRefresh = false) {
+	if (cachedAuthToken && !forceRefresh) return cachedAuthToken;
 	try {
 		const res = await fetch(chrome.runtime.getURL("bridge-token.json"), { cache: "no-store" });
 		if (res.ok) {
@@ -25,11 +25,24 @@ async function authFetch(url, options = {}) {
 	}
 	const headers = new Headers(options.headers || {});
 	headers.set("Authorization", `Bearer ${token}`);
-	return fetch(url, {
+	const res = await fetch(url, {
 		...options,
 		headers,
 		cache: "no-store",
 	});
+	if (res.status === 401) {
+		const refreshed = await getAuthToken(true);
+		if (refreshed && refreshed !== token) {
+			const retryHeaders = new Headers(options.headers || {});
+			retryHeaders.set("Authorization", `Bearer ${refreshed}`);
+			return fetch(url, {
+				...options,
+				headers: retryHeaders,
+				cache: "no-store",
+			});
+		}
+	}
+	return res;
 }
 
 // Fetch state from local desktop server

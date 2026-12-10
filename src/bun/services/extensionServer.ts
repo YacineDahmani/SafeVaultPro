@@ -17,7 +17,7 @@ import {
 } from "./windowManager";
 import { DEFAULT_SETTINGS, type VaultSettings } from "../db/settingsStorage";
 import { updateTrayStatus } from "./trayService";
-import { openInDefaultBrowser, openExtensionFolder } from "./urlOpener";
+import { openInDefaultBrowser, openExtensionFolder, resolveExtensionDir, resolveExtensionDirs } from "./urlOpener";
 
 const PORT = 48920;
 
@@ -34,7 +34,6 @@ function getAppDataDir(): string {
 
 function loadOrGenerateBridgeToken(): string {
 	const appTokenPath = path.join(getAppDataDir(), "bridge-token.json");
-	const extTokenPath = path.resolve(process.cwd(), "src", "extension", "bridge-token.json");
 
 	let token = "";
 	try {
@@ -55,13 +54,15 @@ function loadOrGenerateBridgeToken(): string {
 		}
 	}
 
-	// Mirror machine-unique token to unpacked extension directory if present
-	try {
-		const extDir = path.dirname(extTokenPath);
-		if (fs.existsSync(extDir)) {
+	// Mirror machine-unique token to all detected unpacked extension directories (dev & packaged)
+	for (const extDir of resolveExtensionDirs()) {
+		try {
+			const extTokenPath = path.join(extDir, "bridge-token.json");
 			fs.writeFileSync(extTokenPath, JSON.stringify({ token }, null, 2), { encoding: "utf-8", mode: 0o600 });
+		} catch (e) {
+			console.warn("[Bridge] Failed to mirror bridge token to extension dir:", extDir, e);
 		}
-	} catch {}
+	}
 
 	return token;
 }
@@ -498,7 +499,7 @@ export function startExtensionServer() {
 				if (url.pathname === "/api/status") {
 					const isUnlocked = vaultBackend.getUnlockStatus() || syncedUnlocked;
 					const isConfigured = vaultBackend.isConfigured() || syncedUnlocked;
-					const extensionPath = path.resolve(process.cwd(), "src", "extension");
+					const extensionPath = resolveExtensionDir();
 					return new Response(
 						JSON.stringify({
 							success: true,

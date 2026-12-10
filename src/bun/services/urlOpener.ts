@@ -71,10 +71,44 @@ export function openInDefaultBrowser(rawUrl: string): boolean {
 }
 
 /**
+ * Resolves all valid unpacked extension directories across dev and packaged builds.
+ */
+export function resolveExtensionDirs(): string[] {
+	const candidates = [
+		path.resolve(process.cwd(), "src", "extension"),
+		path.resolve(process.cwd(), "browser-extension"),
+		path.resolve(process.cwd(), "..", "browser-extension"),
+		path.resolve(path.dirname(process.execPath), "..", "browser-extension"),
+		path.resolve(path.dirname(process.execPath), "..", "..", "browser-extension"),
+		path.resolve(process.cwd(), "..", "..", "..", "src", "extension"),
+		path.resolve(path.dirname(process.execPath), "..", "..", "..", "src", "extension"),
+	];
+
+	const seen = new Set<string>();
+	const found: string[] = [];
+	for (const dir of candidates) {
+		const normalized = path.normalize(dir);
+		if (seen.has(normalized)) continue;
+		seen.add(normalized);
+		if (fs.existsSync(path.join(normalized, "manifest.json"))) {
+			found.push(normalized);
+		}
+	}
+	return found;
+}
+
+/**
+ * Returns the primary unpacked extension directory for the current runtime.
+ */
+export function resolveExtensionDir(): string {
+	return resolveExtensionDirs()[0] || path.resolve(process.cwd(), "src", "extension");
+}
+
+/**
  * Opens the extension folder in the user's OS file explorer.
  */
 export function openExtensionFolder(): boolean {
-	const extPath = path.resolve(process.cwd(), "src", "extension");
+	const extPath = resolveExtensionDir();
 	if (!fs.existsSync(extPath)) {
 		console.warn("[UrlOpener] Extension directory does not exist:", extPath);
 		return false;
